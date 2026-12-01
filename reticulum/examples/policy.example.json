@@ -1,0 +1,41 @@
+{
+  "status": "design-policy-see-implemented-rns-v1-for-enforced-limits",
+  "schema_version": 0,
+  "network": {
+    "stack": "reticulum",
+    "enable_webrtc": false,
+    "bootstrap_minimum": 2
+  },
+  "delivery": {
+    "engine": "rns-custom",
+    "receipt_required": "application_commit",
+    "propagation_fallback": false,
+    "active_attempts_per_event_device": 1,
+    "default_ttl_seconds": 604800,
+    "maximum_ttl_seconds": 2592000,
+    "dedup_retention_after_expiry_seconds": 604800,
+    "maximum_clock_skew_seconds": 300,
+    "maximum_text_utf8_bytes": 4096,
+    "maximum_encoded_event_bytes": 16384,
+    "mailbox_fallback": true
+  },
+  "outbox": {
+    "maximum_events": 10000,
+    "maximum_bytes": 268435456
+  },
+  "blobs": {
+    "maximum_file_bytes": 16777216,
+    "storage_bytes_per_lab_node": 1073741824,
+    "required_storage_receipts": 2,
+    "candidate_part_sizes_bytes": [
+      65536,
+      1048576
+    ]
+  },
+  "slow_link": {
+    "maximum_text_utf8_bytes": 1024,
+    "background_file_transfers": false,
+    "background_history_sync": false,
+    "bulk_transfer_requires_explicit_request": true
+  }
+}

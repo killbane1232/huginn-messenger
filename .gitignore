@@ -27,3 +27,16 @@ build.sh
 libhuginn_messenger.h
 libhuginn_messenger.so
 dist/
+
+# Independent Reticulum runtime
+.venv/
+__pycache__/
+.pytest_cache/
+*.egg-info/
+reticulum/build/
+reticulum/dist/
+dist/
+var/
+.huginn-rns/
+.muninn-rns/
+network-report/
