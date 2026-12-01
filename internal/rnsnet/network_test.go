@@ -1,0 +1,146 @@
+package rnsnet
+
+import (
+	"bytes"
+	"context"
+	"crypto/rand"
+	"fmt"
+	"net"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+)
+
+func TestParseAddress(t *testing.T) {
+	good := "0123456789abcdef0123456789abcdef"
+	for _, raw := range []string{good, "rns://" + strings.ToUpper(good)} {
+		got, err := ParseAddress(raw)
+		if err != nil || got != good {
+			t.Fatalf("%q: %s %v", raw, got, err)
+		}
+	}
+	for _, raw := range []string{"", "http://" + good, good + "/", "rns://localhost", good[:30]} {
+		if _, err := ParseAddress(raw); err == nil {
+			t.Fatalf("accepted %q", raw)
+		}
+	}
+}
+
+// Separate OS processes are intentional: the upstream embedded stack has
+// process-global registries. A real network also catches reverse-Link mistakes.
+func TestRNSNativeRoundTrip(t *testing.T) {
+	if os.Getenv("RNS_INTEGRATION") != "1" {
+		t.Skip("set RNS_INTEGRATION=1 for local TCP integration")
+	}
+	root := t.TempDir()
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	port := fmt.Sprint(listener.Addr().(*net.TCPAddr).Port)
+	listener.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 150*time.Second)
+	defer cancel()
+	start := func(role, target string) *exec.Cmd {
+		cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestRNSProcess$")
+		cmd.Env = append(os.Environ(), "RNS_HELPER="+role, "RNS_ROOT="+root, "RNS_PORT="+port, "RNS_TARGET="+target)
+		return cmd
+	}
+	server := start("server", "")
+	var serverLog bytes.Buffer
+	server.Stdout = &serverLog
+	server.Stderr = &serverLog
+	if err := server.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		server.Process.Kill()
+		server.Wait()
+		if t.Failed() {
+			t.Log(serverLog.String())
+		}
+	}()
+	var addr []byte
+	for len(addr) == 0 {
+		addr, _ = os.ReadFile(filepath.Join(root, "address"))
+		select {
+		case <-ctx.Done():
+			t.Fatal("server startup timeout")
+		case <-time.After(100 * time.Millisecond):
+		}
+	}
+	if out, err := start("client", string(addr)).CombinedOutput(); err != nil {
+		t.Fatalf("client: %v\n%s", err, out)
+	}
+}
+
+func TestRNSProcess(t *testing.T) {
+	role := os.Getenv("RNS_HELPER")
+	if role == "" {
+		t.Skip("subprocess helper")
+	}
+	dir := filepath.Join(os.Getenv("RNS_ROOT"), role)
+	os.MkdirAll(dir, 0700)
+	iface := "type = TCPClientInterface\n enabled = Yes\n target_host = 127.0.0.1\n target_port = " + os.Getenv("RNS_PORT")
+	if role == "server" {
+		iface = "type = TCPServerInterface\n enabled = Yes\n listen_ip = 127.0.0.1\n listen_port = " + os.Getenv("RNS_PORT")
+	}
+	config := filepath.Join(dir, "config")
+	if err := os.WriteFile(config, []byte("[reticulum]\n share_instance = No\n enable_transport = No\n[interfaces]\n [[Test]]\n "+iface+"\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	n, err := New(config, filepath.Join(dir, "identity"), PeerService)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer n.Close()
+	if err := n.Handle("/echo", func(peer string, data []byte) ([]byte, error) {
+		if _, err := ParseAddress(peer); err != nil {
+			return nil, err
+		}
+		return data, nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if role == "server" {
+		if err := n.Handle("/reverse", func(peer string, data []byte) ([]byte, error) {
+			return n.Call(context.Background(), peer, "/echo", data)
+		}); err != nil {
+			t.Fatal(err)
+		}
+		os.WriteFile(filepath.Join(os.Getenv("RNS_ROOT"), "address"), []byte(n.Address()), 0600)
+		<-time.After(140 * time.Second)
+		return
+	}
+	payload := make([]byte, 128<<10)
+	rand.Read(payload)
+	target := os.Getenv("RNS_TARGET")
+	for _, path := range []string{"/echo", "/reverse", "/echo"} {
+		var got []byte
+		for attempt := 0; attempt < 3; attempt++ {
+			got, err = n.Call(context.Background(), target, path, payload)
+			if err == nil {
+				break
+			}
+		}
+		if err != nil {
+			t.Fatalf("%s: %v", path, err)
+		}
+		if !bytes.Equal(got, payload) {
+			t.Fatalf("%s payload mismatch", path)
+		}
+	}
+	old := n.Address()
+	n.Close()
+	restarted, err := New(config, filepath.Join(dir, "identity"), PeerService)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer restarted.Close()
+	if restarted.Address() != old {
+		t.Fatal("identity changed on restart")
+	}
+}

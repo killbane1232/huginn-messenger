@@ -1,0 +1,14 @@
+--- a/pkg/interfaces/tcp.go
++++ b/pkg/interfaces/tcp.go
+@@ -167,8 +167,10 @@
+ 	}
+ 
+ 	if tc.conn != nil {
++		// onConnected owns the sole reader for an established socket. Start
++		// can run after construction's dial has completed; launching another
++		// reader splits HDLC frames and races on readBuf.
+ 		tc.Online = true
+-		go tc.readLoop()
+ 		tc.Mutex.Unlock()
+ 		return nil
+ 	}

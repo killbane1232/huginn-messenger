@@ -1,5 +1,4 @@
 name: reticulum
-
 on:
   push:
     branches: [reticulum]
@@ -7,70 +6,43 @@ on:
   pull_request:
     branches: [reticulum]
   workflow_dispatch:
-
 permissions:
   contents: read
-
 jobs:
-  verify:
+  test:
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-go@v5
         with:
-          python-version: '3.11'
-      - run: python reticulum/scripts/check_release.py
-      - name: Verify release belongs to Reticulum branch
-        if: startsWith(github.ref, 'refs/tags/')
-        run: python reticulum/scripts/check_release.py --tag "$GITHUB_REF_NAME"
-
-  test:
-    needs: verify
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    strategy:
-      matrix:
-        python: ['3.11', '3.13']
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
-        with:
-          python-version: ${{ matrix.python }}
-      - run: python -m pip install './reticulum[test]'
-      - run: python -m pytest -q reticulum/tests --basetemp=network-report
-      - uses: actions/upload-artifact@v4
-        if: failure()
-        with:
-          name: rns-test-report-${{ matrix.python }}
-          path: |
-            network-report/**/*.log
-            network-report/**/report.json
-
+          go-version-file: go.mod
+      - run: sh scripts/check-rns-release.sh
+      - if: startsWith(github.ref, 'refs/tags/')
+        run: sh scripts/check-rns-release.sh "$GITHUB_REF_NAME"
+      - run: go test ./...
+      - run: go -C third_party/reticulum-go test -race ./pkg/interfaces -run TestHuginnTCPStart
+      - run: go test -race ./internal/rnsnet
+      - run: RNS_INTEGRATION=1 go test -race -timeout 3m ./internal/rnsnet
   package:
     needs: test
-    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        runner: [ubuntu-latest, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-go@v5
         with:
-          python-version: '3.11'
-      - run: python -m pip install build
-      - run: python -m build reticulum --outdir dist
-      - name: Smoke test installed release
-        run: |
-          python -m venv /tmp/rns-package
-          /tmp/rns-package/bin/pip install dist/*.whl
-          /tmp/rns-package/bin/python -m huginn_rns --state /tmp/rns-client init --name ReleaseTest
-          /tmp/rns-package/bin/python -m huginn_rns muninn --state /tmp/rns-server init
-          cd dist
-          sha256sum *.whl *.tar.gz > SHA256SUMS
+          go-version-file: go.mod
+      - run: sh scripts/package-rns.sh
       - uses: actions/upload-artifact@v4
         with:
-          name: rns-packages
-          path: dist/*
-
+          name: rns-${{ matrix.runner }}
+          path: dist/*.tar.gz
+          if-no-files-found: error
   release:
     needs: package
     if: startsWith(github.ref, 'refs/tags/rns-v')
@@ -80,22 +52,24 @@ jobs:
     steps:
       - uses: actions/download-artifact@v4
         with:
-          name: rns-packages
+          pattern: rns-*
+          merge-multiple: true
           path: dist
-      - name: Publish independent prerelease
+      - name: Publish independent Go prerelease
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
         run: |
+          cd dist
+          sha256sum *.tar.gz > SHA256SUMS
           if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
-            gh release upload "$GITHUB_REF_NAME" dist/* --clobber
+            gh release upload "$GITHUB_REF_NAME" ./* --clobber
             gh release edit "$GITHUB_REF_NAME" --prerelease --latest=false
           else
-            gh release create "$GITHUB_REF_NAME" dist/* --verify-tag \
+            gh release create "$GITHUB_REF_NAME" ./* --verify-tag \
               --prerelease --latest=false --generate-notes \
-              --title "Reticulum $GITHUB_REF_NAME"
+              --title "Reticulum Go $GITHUB_REF_NAME"
           fi
-
   container:
     needs: package
     if: github.event_name == 'push'
@@ -127,5 +101,3 @@ jobs:
           platforms: linux/amd64,linux/arm64
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
-          cache-from: type=gha,scope=reticulum
-          cache-to: type=gha,mode=max,scope=reticulum

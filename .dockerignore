@@ -1,10 +1,6 @@
 .git
-.venv
-**/__pycache__
-**/.pytest_cache
-**/*.egg-info
-**/build
-**/dist
+dist
 var
-.huginn-rns
-.muninn-rns
+**/*.db*
+**/*.log
+rns

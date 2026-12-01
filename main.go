@@ -31,6 +31,7 @@ func main() {
 	if cfg.PeerID != "" {
 		opts = append(opts, messenger.WithPeerID(cfg.PeerID))
 	}
+	opts = append(opts, messenger.WithRNSConfig(cfg.RNSConfig))
 	m, err := messenger.New(cfg.Username, mc, cfg.DBPath, opts...)
 	if err != nil {
 		log.Fatalf("failed to create messenger: %v", err)
@@ -42,6 +43,13 @@ func main() {
 
 	log.Printf("started: username=%s muninn=%s db=%s", cfg.Username, m.Config().MuninnAddr, cfg.DBPath)
 
+	if cfg.Stdio {
+		defer m.Shutdown()
+		if err := serveStdio(m, os.Stdin, os.Stdout); err != nil {
+			log.Printf("stdio: %v", err)
+		}
+		return
+	}
 	sigCh := make(chan os.Signal, 1)
 	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
 	<-sigCh

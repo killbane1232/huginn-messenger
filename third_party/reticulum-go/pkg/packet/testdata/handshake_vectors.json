@@ -1,0 +1,88 @@
+{
+  "format_version": 1,
+  "vectors": [
+    {
+      "name": "announce_h2",
+      "raw_hex": "4100abababababababababababababababab3402bb02d9b4b78f7df8c2e1cd8d8748002fe7032720aa8826ec09237ce4dce4fa7a470d2d3d052a9f2c20bbcbf073ae551cd538a2d6227cad84df3a24bf3e63aab2f68f504190b4fa48c3e4da0a5f1f1972ea66915f2f5fedf91627d188bcaa006adce490e6bc2848dd79abb2148f0e5f6900b58ee5e0cc3a7a162e8fccc75a53078b54aa15b6ca81989e8874beaa9d036fc332b9b31ed99b334018683c73437a851600020102",
+      "packet_type_name": "ANNOUNCE",
+      "context_name": "NONE",
+      "header_type": 1,
+      "destination_type_name": "SINGLE",
+      "tree": {
+        "ok": true,
+        "raw_hex": "4100abababababababababababababababab3402bb02d9b4b78f7df8c2e1cd8d8748002fe7032720aa8826ec09237ce4dce4fa7a470d2d3d052a9f2c20bbcbf073ae551cd538a2d6227cad84df3a24bf3e63aab2f68f504190b4fa48c3e4da0a5f1f1972ea66915f2f5fedf91627d188bcaa006adce490e6bc2848dd79abb2148f0e5f6900b58ee5e0cc3a7a162e8fccc75a53078b54aa15b6ca81989e8874beaa9d036fc332b9b31ed99b334018683c73437a851600020102",
+        "raw_len": 185,
+        "flags": 65,
+        "hops": 0,
+        "header_type": 1,
+        "context_flag": false,
+        "transport_type": 0,
+        "destination_type": 0,
+        "packet_type": 1,
+        "packet_type_name": "ANNOUNCE",
+        "destination_type_name": "SINGLE",
+        "context": 0,
+        "context_name": "NONE",
+        "destination_hash": "3402bb02d9b4b78f7df8c2e1cd8d8748",
+        "transport_id": "abababababababababababababababab",
+        "data_len": 150,
+        "data_hex_prefix": "2fe7032720aa8826ec09237ce4dce4fa7a470d2d3d052a9f2c20bbcbf073ae55"
+      }
+    },
+    {
+      "name": "path_response_announce",
+      "raw_hex": "5100abababababababababababababababab3402bb02d9b4b78f7df8c2e1cd8d87480b2fe7032720aa8826ec09237ce4dce4fa7a470d2d3d052a9f2c20bbcbf073ae551cd538a2d6227cad84df3a24bf3e63aab2f68f504190b4fa48c3e4da0a5f1f1972ea66915f2f5fedf91627d188bcaa006adce490e6bc2848dd79abb2148f0e5f6900b58ee5e0cc3a7a162e8fccc75a53078b54aa15b6ca81989e8874beaa9d036fc332b9b31ed99b334018683c73437a851600020102",
+      "packet_type_name": "ANNOUNCE",
+      "context_name": "PATH_RESPONSE",
+      "header_type": 1,
+      "destination_type_name": "SINGLE",
+      "tree": {
+        "ok": true,
+        "raw_hex": "5100abababababababababababababababab3402bb02d9b4b78f7df8c2e1cd8d87480b2fe7032720aa8826ec09237ce4dce4fa7a470d2d3d052a9f2c20bbcbf073ae551cd538a2d6227cad84df3a24bf3e63aab2f68f504190b4fa48c3e4da0a5f1f1972ea66915f2f5fedf91627d188bcaa006adce490e6bc2848dd79abb2148f0e5f6900b58ee5e0cc3a7a162e8fccc75a53078b54aa15b6ca81989e8874beaa9d036fc332b9b31ed99b334018683c73437a851600020102",
+        "raw_len": 185,
+        "flags": 81,
+        "hops": 0,
+        "header_type": 1,
+        "context_flag": false,
+        "transport_type": 1,
+        "destination_type": 0,
+        "packet_type": 1,
+        "packet_type_name": "ANNOUNCE",
+        "destination_type_name": "SINGLE",
+        "context": 11,
+        "context_name": "PATH_RESPONSE",
+        "destination_hash": "3402bb02d9b4b78f7df8c2e1cd8d8748",
+        "transport_id": "abababababababababababababababab",
+        "data_len": 150,
+        "data_hex_prefix": "2fe7032720aa8826ec09237ce4dce4fa7a470d2d3d052a9f2c20bbcbf073ae55"
+      }
+    },
+    {
+      "name": "link_request",
+      "raw_hex": "02003402bb02d9b4b78f7df8c2e1cd8d874800cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd",
+      "packet_type_name": "LINKREQUEST",
+      "context_name": "NONE",
+      "header_type": 0,
+      "destination_type_name": "SINGLE",
+      "tree": {
+        "ok": true,
+        "raw_hex": "02003402bb02d9b4b78f7df8c2e1cd8d874800cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd",
+        "raw_len": 83,
+        "flags": 2,
+        "hops": 0,
+        "header_type": 0,
+        "context_flag": false,
+        "transport_type": 0,
+        "destination_type": 0,
+        "packet_type": 2,
+        "packet_type_name": "LINKREQUEST",
+        "destination_type_name": "SINGLE",
+        "context": 0,
+        "context_name": "NONE",
+        "destination_hash": "3402bb02d9b4b78f7df8c2e1cd8d8748",
+        "data_len": 64,
+        "data_hex_prefix": "cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd"
+      }
+    }
+  ]
+}

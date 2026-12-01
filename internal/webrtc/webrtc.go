@@ -1,6 +1,7 @@
 package webrtc
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"log"
@@ -8,6 +9,8 @@ import (
 	"time"
 
 	pion "github.com/pion/webrtc/v4"
+
+	"github.com/killbane1232/huginn-messenger/internal/rnsnet"
 )
 
 type ChatMessage struct {
@@ -110,6 +113,8 @@ const (
 )
 
 type Manager struct {
+	rns               *rnsnet.Network
+	rnsWG             sync.WaitGroup
 	mu                sync.RWMutex
 	connections       map[string]*pion.PeerConnection
 	dataChans         map[string]*pion.DataChannel
@@ -195,7 +200,11 @@ func (m *Manager) submitAsync(job func()) {
 	job()
 }
 
-func (m *Manager) onMessage(remoteID string, msg pion.DataChannelMessage) {
+func (m *Manager) onMessage(remoteID string, msg pion.DataChannelMessage, synchronous ...bool) {
+	dispatch := m.submitAsync
+	if len(synchronous) > 0 && synchronous[0] {
+		dispatch = func(job func()) { job() }
+	}
 	var env envelope
 	if err := json.Unmarshal(msg.Data, &env); err != nil {
 		return
@@ -216,7 +225,7 @@ func (m *Manager) onMessage(remoteID string, msg pion.DataChannelMessage) {
 		}
 		var req ChunkStoreRequest
 		if json.Unmarshal(env.Data, &req) == nil {
-			m.submitAsync(func() { m.chunkStore(remoteID, req) })
+			dispatch(func() { m.chunkStore(remoteID, req) })
 		}
 	case MsgTypeChunkStoreBatch:
 		if m.chunkStore == nil {
@@ -224,7 +233,7 @@ func (m *Manager) onMessage(remoteID string, msg pion.DataChannelMessage) {
 		}
 		var batch ChunkStoreBatchRequest
 		if json.Unmarshal(env.Data, &batch) == nil {
-			m.submitAsync(func() { m.storeChunkBatch(remoteID, batch) })
+			dispatch(func() { m.storeChunkBatch(remoteID, batch) })
 		}
 	case MsgTypeChunkStoreAck:
 		var ack ChunkStoreAck
@@ -252,7 +261,7 @@ func (m *Manager) onMessage(remoteID string, msg pion.DataChannelMessage) {
 		}
 		var msg ChunkStoreRequest
 		if json.Unmarshal(env.Data, &msg) == nil {
-			m.submitAsync(func() { m.chunkStore(remoteID, msg) })
+			dispatch(func() { m.chunkStore(remoteID, msg) })
 		}
 	case MsgTypeReloginRequest:
 		if m.reloginReq == nil {
@@ -260,7 +269,7 @@ func (m *Manager) onMessage(remoteID string, msg pion.DataChannelMessage) {
 		}
 		var req ReloginRequest
 		if json.Unmarshal(env.Data, &req) == nil {
-			m.submitAsync(func() { m.reloginReq(remoteID, req) })
+			dispatch(func() { m.reloginReq(remoteID, req) })
 		}
 	case MsgTypeReloginResponse:
 		if m.reloginResp == nil {
@@ -284,7 +293,7 @@ func (m *Manager) onMessage(remoteID string, msg pion.DataChannelMessage) {
 		}
 		var req StateSyncRequest
 		if json.Unmarshal(env.Data, &req) == nil {
-			m.submitAsync(func() { m.stateSyncReq(remoteID, req) })
+			dispatch(func() { m.stateSyncReq(remoteID, req) })
 		}
 	case MsgTypeStateSyncManifest:
 		if m.stateSyncManifest == nil {
@@ -308,7 +317,7 @@ func (m *Manager) onMessage(remoteID string, msg pion.DataChannelMessage) {
 		}
 		var ack StateSyncAck
 		if json.Unmarshal(env.Data, &ack) == nil {
-			m.submitAsync(func() { m.stateSyncAck(remoteID, ack) })
+			dispatch(func() { m.stateSyncAck(remoteID, ack) })
 		}
 	}
 }
@@ -333,6 +342,10 @@ func (m *Manager) sendEnvelope(remoteID, msgType string, v any) error {
 	raw, err := json.Marshal(env)
 	if err != nil {
 		return fmt.Errorf("marshal %s envelope: %w", msgType, err)
+	}
+	if m.rns != nil {
+		_, err := m.rns.Call(context.Background(), remoteID, "/huginn/v1", raw)
+		return err
 	}
 	m.mu.RLock()
 	dc, ok := m.dataChans[remoteID]
@@ -515,57 +528,19 @@ func (m *Manager) AddICECandidate(remoteID string, candidate pion.ICECandidateIn
 }
 
 func (m *Manager) SendMessage(remoteID, text string, timestamp time.Time, msgID string) error {
-	m.mu.RLock()
-	dc, ok := m.dataChans[remoteID]
-	m.mu.RUnlock()
-	if !ok || dc == nil {
-		return fmt.Errorf("no data channel to %s", remoteID)
-	}
-
-	chat := ChatMessage{From: m.localID, Text: text, Timestamp: timestamp, MsgID: msgID}
-	chatData, _ := json.Marshal(chat)
-	env := envelope{Type: MsgTypeChat, Data: chatData}
-	raw, _ := json.Marshal(env)
-	return dc.Send(raw)
+	return m.sendEnvelope(remoteID, MsgTypeChat, ChatMessage{From: m.localID, Text: text, Timestamp: timestamp, MsgID: msgID})
 }
 
 func (m *Manager) SendChunkStore(remoteID string, req ChunkStoreRequest) error {
-	m.mu.RLock()
-	dc, ok := m.dataChans[remoteID]
-	m.mu.RUnlock()
-	if !ok || dc == nil {
-		return fmt.Errorf("no data channel to %s", remoteID)
-	}
-	reqData, _ := json.Marshal(req)
-	env := envelope{Type: MsgTypeChunkStore, Data: reqData}
-	raw, _ := json.Marshal(env)
-	return dc.Send(raw)
+	return m.sendEnvelope(remoteID, MsgTypeChunkStore, req)
 }
 
 func (m *Manager) SendChunkStoreBatch(remoteID string, batch ChunkStoreBatchRequest) error {
-	m.mu.RLock()
-	dc, ok := m.dataChans[remoteID]
-	m.mu.RUnlock()
-	if !ok || dc == nil {
-		return fmt.Errorf("no data channel to %s", remoteID)
-	}
-	reqData, _ := json.Marshal(batch)
-	env := envelope{Type: MsgTypeChunkStoreBatch, Data: reqData}
-	raw, _ := json.Marshal(env)
-	return dc.Send(raw)
+	return m.sendEnvelope(remoteID, MsgTypeChunkStoreBatch, batch)
 }
 
 func (m *Manager) SendChunkGet(remoteID string, req ChunkGetRequest) error {
-	m.mu.RLock()
-	dc, ok := m.dataChans[remoteID]
-	m.mu.RUnlock()
-	if !ok || dc == nil {
-		return fmt.Errorf("no data channel to %s", remoteID)
-	}
-	reqData, _ := json.Marshal(req)
-	env := envelope{Type: MsgTypeChunkGet, Data: reqData}
-	raw, _ := json.Marshal(env)
-	return dc.Send(raw)
+	return m.sendEnvelope(remoteID, MsgTypeChunkGet, req)
 }
 
 func (m *Manager) SendReloginRequest(remoteID string, req ReloginRequest) error {
@@ -597,6 +572,9 @@ func (m *Manager) SendStateSyncAck(remoteID string, ack StateSyncAck) error {
 }
 
 func (m *Manager) BufferedAmount(remoteID string) (uint64, bool) {
+	if m.rns != nil {
+		return 0, m.rns.IsConnected(remoteID)
+	}
 	m.mu.RLock()
 	dc, ok := m.dataChans[remoteID]
 	m.mu.RUnlock()
@@ -607,6 +585,9 @@ func (m *Manager) BufferedAmount(remoteID string) (uint64, bool) {
 }
 
 func (m *Manager) IsConnected(remoteID string) bool {
+	if m.rns != nil {
+		return m.rns.IsConnected(remoteID)
+	}
 	m.mu.RLock()
 	dc, ok := m.dataChans[remoteID]
 	m.mu.RUnlock()
@@ -617,6 +598,9 @@ func (m *Manager) IsConnected(remoteID string) bool {
 // It is intentionally separate from IsConnected, which requires an open data
 // channel and is therefore safe to use before sending application data.
 func (m *Manager) HasConnection(remoteID string) bool {
+	if m.rns != nil {
+		return m.rns.IsConnected(remoteID)
+	}
 	m.mu.RLock()
 	_, ok := m.connections[remoteID]
 	m.mu.RUnlock()
@@ -624,6 +608,10 @@ func (m *Manager) HasConnection(remoteID string) bool {
 }
 
 func (m *Manager) Close(remoteID string) {
+	if m.rns != nil {
+		m.rns.Disconnect(remoteID)
+		return
+	}
 	m.mu.Lock()
 	pc := m.connections[remoteID]
 	delete(m.connections, remoteID)
@@ -635,6 +623,11 @@ func (m *Manager) Close(remoteID string) {
 }
 
 func (m *Manager) CloseAll() {
+	if m.rns != nil {
+		m.rns.Close()
+		m.rnsWG.Wait()
+		return
+	}
 	m.mu.Lock()
 	connections := make([]*pion.PeerConnection, 0, len(m.connections))
 	for _, pc := range m.connections {

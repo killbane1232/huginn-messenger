@@ -28,15 +28,9 @@ libhuginn_messenger.h
 libhuginn_messenger.so
 dist/
 
-# Independent Reticulum runtime
-.venv/
-__pycache__/
-.pytest_cache/
-*.egg-info/
-reticulum/build/
-reticulum/dist/
+# Reticulum Go state and build artifacts
 dist/
 var/
-.huginn-rns/
-.muninn-rns/
+/rns/
+*.db.rns/
 network-report/

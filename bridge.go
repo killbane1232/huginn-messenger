@@ -80,10 +80,10 @@ func messenger_create_with_config(jsonConfig, dbPath *C.char) C.long {
 	if err := json.Unmarshal([]byte(C.GoString(jsonConfig)), &cfg); err != nil {
 		return -3
 	}
-	return createMessenger(cfg.Username, cfg.MuninnAddr, C.GoString(dbPath), cfg.ChunkTTL, cfg.PeerFlag, cfg.MuninnServers, cfg.MuninnICE)
+	return createMessenger(cfg.Username, cfg.MuninnAddr, C.GoString(dbPath), cfg.ChunkTTL, cfg.PeerFlag, cfg.MuninnServers, cfg.MuninnICE, cfg.RNSConfig)
 }
 
-func createMessenger(goUser, goMuninn, goDB, goTTL, requestedPeerFlag string, servers []string, profiles map[string]config.ICEConfig) C.long {
+func createMessenger(goUser, goMuninn, goDB, goTTL, requestedPeerFlag string, servers []string, profiles map[string]config.ICEConfig, rnsConfigs ...string) C.long {
 	if goUser == "" {
 		return -1
 	}
@@ -125,6 +125,9 @@ func createMessenger(goUser, goMuninn, goDB, goTTL, requestedPeerFlag string, se
 	if profiles != nil {
 		mOpts = append(mOpts, messenger.WithMuninnICE(profiles))
 	}
+	if len(rnsConfigs) > 0 {
+		mOpts = append(mOpts, messenger.WithRNSConfig(rnsConfigs[0]))
+	}
 	m, err := messenger.New(cfg.Username, mc, cfg.DBPath, mOpts...)
 	if err != nil {
 		if errors.Is(err, messenger.ErrMuninnAddressRequired) {
@@ -135,6 +138,7 @@ func createMessenger(goUser, goMuninn, goDB, goTTL, requestedPeerFlag string, se
 	}
 
 	storedCfg := m.Config()
+	cfg.RNSConfig = storedCfg.RNSConfig
 	cfg.MuninnICE = config.CloneMuninnICE(storedCfg.MuninnICE)
 	cfg.MuninnServers = append([]string(nil), storedCfg.MuninnServers...)
 	if storedCfg.Username != "" {
@@ -464,6 +468,7 @@ func messenger_get_config(handle C.long) *C.char {
 	}
 	cfg := inst.m.Config()
 	resp := map[string]interface{}{
+		"rns_config":     cfg.RNSConfig,
 		"muninn_servers": cfg.MuninnServers,
 		"muninn_ice":     cfg.MuninnICE,
 		"username":       cfg.Username,
@@ -483,6 +488,7 @@ func messenger_save_config(handle C.long, jsonConfig *C.char) *C.char {
 		return errorJSON("invalid handle")
 	}
 	var req struct {
+		RNSConfig     *string                     `json:"rns_config"`
 		Username      string                      `json:"username"`
 		PeerID        string                      `json:"peer_id"`
 		Muninn        string                      `json:"muninn"`
@@ -494,6 +500,9 @@ func messenger_save_config(handle C.long, jsonConfig *C.char) *C.char {
 		return errorJSON("bad request: " + err.Error())
 	}
 	cfg := inst.m.Config()
+	if req.RNSConfig != nil {
+		cfg.RNSConfig = *req.RNSConfig
+	}
 	if req.MuninnICE != nil {
 		cfg.MuninnICE = config.CloneMuninnICE(req.MuninnICE)
 	}

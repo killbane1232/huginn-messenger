@@ -285,6 +285,9 @@ func (m *Messenger) refreshPeerByKey(ctx context.Context, key string) *muninn.Pe
 }
 
 func (m *Messenger) ConnectPeer(toPeerID string) error {
+	if m.rnsNetwork != nil {
+		return m.rtcManager.ConnectRNS(m.ctx, toPeerID)
+	}
 	if m.rtcManager.HasConnection(toPeerID) {
 		return nil
 	}

@@ -102,6 +102,7 @@ func (p Peer) DisplayLogin() string {
 }
 
 type RegisterRequest struct {
+	RNSBinding    string   `json:"rns_binding,omitempty"`
 	MuninnServers []string `json:"muninn_servers,omitempty"`
 	ID            string   `json:"id"`
 	Login         string   `json:"login"`

@@ -57,6 +57,10 @@ func (s *SQLiteStore) SaveKeysJSON(data string) error {
 func (s *SQLiteStore) LoadAppConfig() (*config.Config, error) {
 	cfg := &config.Config{}
 	hasValue := false
+	if v, err := s.GetConfigValue("rns_config"); err == nil {
+		cfg.RNSConfig = v
+		hasValue = true
+	}
 
 	if v, err := s.GetConfigValue(ConfigUsername); err == nil {
 		cfg.Username = v
@@ -99,6 +103,9 @@ func (s *SQLiteStore) LoadAppConfig() (*config.Config, error) {
 func (s *SQLiteStore) SaveAppConfig(cfg *config.Config) error {
 	if cfg == nil {
 		return fmt.Errorf("config is nil")
+	}
+	if err := s.SetConfigValue("rns_config", cfg.RNSConfig); err != nil {
+		return err
 	}
 	if cfg.Username != "" {
 		if err := s.SetConfigValue(ConfigUsername, cfg.Username); err != nil {
