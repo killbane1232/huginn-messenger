@@ -89,7 +89,11 @@ func TestRNSProcess(t *testing.T) {
 		iface = "type = TCPServerInterface\n enabled = Yes\n listen_ip = 127.0.0.1\n listen_port = " + os.Getenv("RNS_PORT")
 	}
 	config := filepath.Join(dir, "config")
-	if err := os.WriteFile(config, []byte("[reticulum]\n share_instance = No\n enable_transport = No\n[interfaces]\n [[Test]]\n "+iface+"\n"), 0600); err != nil {
+	// This fixture verifies RPC and restart, not proof-of-work throughput.
+	// Production stamp costs can delay the client's announce beyond the reverse
+	// request deadline under -race, leaving the server without a return path.
+	stamps := "[stamps]\n destination_cost = 8\n destination_value = 8\n pr_cost = 4\n pr_value = 4\n lr_cost = 4\n"
+	if err := os.WriteFile(config, []byte("[reticulum]\n share_instance = No\n enable_transport = No\n"+stamps+"[interfaces]\n [[Test]]\n "+iface+"\n"), 0600); err != nil {
 		t.Fatal(err)
 	}
 	n, err := New(config, filepath.Join(dir, "identity"), PeerService)
@@ -142,5 +146,9 @@ func TestRNSProcess(t *testing.T) {
 	defer restarted.Close()
 	if restarted.Address() != old {
 		t.Fatal("identity changed on restart")
+	}
+	got, err := restarted.Call(context.Background(), target, "/echo", payload)
+	if err != nil || !bytes.Equal(got, payload) {
+		t.Fatalf("RPC after restart: %v, payload bytes=%d", err, len(got))
 	}
 }

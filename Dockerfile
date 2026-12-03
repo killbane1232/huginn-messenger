@@ -1,17 +1,30 @@
-FROM golang:1.27.4-bookworm AS build
+# syntax=docker/dockerfile:1
+FROM golang:1.27.4-bookworm AS library-builder
+WORKDIR /src
+COPY go.mod go.sum ./
+COPY third_party/reticulum-go ./third_party/reticulum-go
+RUN --mount=type=cache,target=/go/pkg/mod go mod download
+COPY . .
+RUN --mount=type=cache,target=/root/.cache/go-build \
+    go build -ldflags='-checklinkname=0' -buildmode=c-shared -o /out/libhuginn_messenger.so .
+
+FROM scratch AS library
+COPY --from=library-builder /out/libhuginn_messenger.so /libhuginn_messenger.so
+COPY --from=library-builder /out/libhuginn_messenger.h /libhuginn_messenger.h
+
+FROM golang:1.27.4-alpine AS builder
+RUN apk add --no-cache gcc musl-dev
 WORKDIR /src
 COPY go.mod go.sum ./
 COPY third_party/reticulum-go ./third_party/reticulum-go
 RUN go mod download
 COPY . .
-RUN mkdir /out && CGO_ENABLED=0 go build -trimpath -o /out/huginn-core .
-RUN go build -trimpath -buildmode=c-shared -o /out/libhuginn_messenger.so .
-FROM scratch AS library
-COPY --from=build /out/libhuginn_messenger.so /out/libhuginn_messenger.h /
-FROM debian:bookworm-slim AS runtime
-RUN useradd --uid 10001 --create-home rns && mkdir -p /data/rns && chown -R rns:rns /data
-COPY --from=build /out/huginn-core /usr/local/bin/huginn-core
-USER rns
-WORKDIR /data
-VOLUME ["/data"]
-ENTRYPOINT ["huginn-core", "--db", "/data/core.db", "--rns-config", "/data/rns/config"]
+RUN CGO_ENABLED=0 go build -o /huginn .
+
+FROM alpine:3.21
+RUN apk add --no-cache ca-certificates tzdata
+COPY --from=builder /huginn /huginn
+
+COPY /thick-conf.conf /config.conf
+
+ENTRYPOINT ["/huginn"]

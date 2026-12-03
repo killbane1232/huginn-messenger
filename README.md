@@ -1,7 +1,9 @@
-# Huginn core RNS — Go fork
+# Huginn core — HTTP/WebRTC и Reticulum
 
-Ветка `reticulum`, версия `0.2.0`. Существующий Go core, SQLite, группы, файлы,
-очереди доставки и C ABI работают с нативным транспортом Reticulum.
+`main` поддерживает HTTP/WebRTC и нативный Go Reticulum с прежним C ABI.
+SQLite, аккаунты, группы, файлы и очереди доставки сохраняются. HTTP URL выбирает
+прежний транспорт, `rns://` вместе с `--rns-config` — Reticulum. Стандартные
+Docker-сборки и релизы `v*` сохранены; RNS-образ собирается из `Dockerfile.rns`.
 Python runtime не нужен; предыдущий прототип остаётся в истории Git.
 
 ## Сборка и запуск
@@ -125,5 +127,5 @@ CI требует, чтобы commit тега принадлежал `origin/ret
 Внешние secrets не нужны: Actions использует `contents: write` для release и
 `packages: write` для GHCR. Сам этот checkout ничего не публикует.
 
-Старые инструкции: [README.webrtc.md](README.webrtc.md). Исходный workflow
-сохранён в `.github/legacy-workflows/` и не выполняется на этой ветке.
+Старые инструкции: [README.webrtc.md](README.webrtc.md). Стандартный workflow `.github/workflows/build.yml` работает на `main`;
+отдельный `.github/workflows/reticulum.yml` сохраняет RNS prerelease-канал.
