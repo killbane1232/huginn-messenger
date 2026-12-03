@@ -10,7 +10,9 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/google/uuid"
@@ -23,6 +25,8 @@ import (
 
 	//"runtime/debug"
 	pion "github.com/pion/webrtc/v4"
+
+	"github.com/killbane1232/huginn-messenger/internal/rnsnet"
 )
 
 type ChatMessage struct {
@@ -76,6 +80,7 @@ const (
 )
 
 type messengerOpts struct {
+	rnsConfig        string
 	muninnICE        map[string]config.ICEConfig
 	muninnServers    []string
 	muninnServersSet bool
@@ -123,9 +128,11 @@ func WithPoll() MessengerOption {
 }
 
 type Messenger struct {
-	ID       string
-	Key      string
-	Username string
+	rnsNetwork   *rnsnet.Network
+	rnsConnected atomic.Bool
+	ID           string
+	Key          string
+	Username     string
 
 	signPublic  ed25519.PublicKey
 	signPrivate ed25519.PrivateKey
@@ -279,6 +286,35 @@ func New(username string, muninnClient *muninn.Client, dbPath string, opts ...Me
 	if muninnClient == nil {
 		muninnClient = muninn.NewClient(addresses[0])
 	}
+	var rnsNetwork *rnsnet.Network
+	initialized := false
+	defer func() {
+		if !initialized && rnsNetwork != nil {
+			rnsNetwork.Close()
+		}
+	}()
+	for _, address := range addresses {
+		if strings.HasPrefix(address, "rns://") != strings.HasPrefix(addresses[0], "rns://") {
+			st.Close()
+			return nil, fmt.Errorf("cannot mix RNS and HTTP Muninn servers")
+		}
+	}
+	if strings.HasPrefix(addresses[0], "rns://") {
+		rnsConfig := o.rnsConfig
+		if rnsConfig == "" {
+			rnsConfig = appCfg.RNSConfig
+		}
+		if rnsConfig == "" {
+			rnsConfig = dbPath + ".rns/config"
+		}
+		rnsNetwork, err = rnsnet.New(rnsConfig, dbPath+".rns/identity", rnsnet.PeerService)
+		if err != nil {
+			st.Close()
+			return nil, fmt.Errorf("start RNS: %w", err)
+		}
+		appCfg.RNSConfig = rnsConfig
+		muninnClient.UseRNS(rnsNetwork)
+	}
 	appCfg.MuninnServers = addresses
 	if o.muninnICE != nil {
 		appCfg.MuninnICE = config.CloneMuninnICE(o.muninnICE)
@@ -319,7 +355,18 @@ func New(username string, muninnClient *muninn.Client, dbPath string, opts ...Me
 	if peerID == "" {
 		peerID = uuid.New().String()
 	}
+	if rnsNetwork != nil {
+		peerID = rnsNetwork.Address()
+	}
 	appCfg.PeerID = peerID
+	if o.peerFlag != "" {
+		appCfg.PeerFlag = string(o.peerFlag)
+	}
+	if err := st.SaveAppConfig(appCfg); err != nil {
+		st.Close()
+		cancel()
+		return nil, err
+	}
 	oldUsername := appCfg.Username
 	if oldUsername == "" {
 		oldUsername = peerID
@@ -370,21 +417,30 @@ func New(username string, muninnClient *muninn.Client, dbPath string, opts ...Me
 		m.handleStateSyncRequest, m.handleStateSyncManifest, m.handleStateSyncChunk, m.handleStateSyncAck,
 		m.handlePeerConnected, m.handlePeerDisconnected, o.iceServers, m.async.submit)
 
-	m.wsClient = muninn.NewSelectedWSClient(muninnClient, peerID)
-	m.wsClient.SetOnSignal(func(sig muninn.Signal) {
-		select {
-		case m.signalChan <- sig:
-		default:
-			log.Printf("dropping ws signal from %s (channel full)", sig.From)
+	m.rnsNetwork = rnsNetwork
+	if rnsNetwork != nil {
+		if err = m.rtcManager.UseRNS(rnsNetwork); err != nil {
+			st.Close()
+			return nil, err
 		}
-	})
-	m.wsClient.SetOnDisconnect(func() {
-		log.Printf("[ws] connection to muninn lost, server selection scheduled")
-		select {
-		case m.wsDisconnected <- struct{}{}:
-		default:
-		}
-	})
+	}
+	if rnsNetwork == nil {
+		m.wsClient = muninn.NewSelectedWSClient(muninnClient, peerID)
+		m.wsClient.SetOnSignal(func(sig muninn.Signal) {
+			select {
+			case m.signalChan <- sig:
+			default:
+				log.Printf("dropping ws signal from %s (channel full)", sig.From)
+			}
+		})
+		m.wsClient.SetOnDisconnect(func() {
+			log.Printf("[ws] connection to muninn lost, server selection scheduled")
+			select {
+			case m.wsDisconnected <- struct{}{}:
+			default:
+			}
+		})
+	}
 	storedPeers, _ := st.GetStoredPeers()
 	for _, sp := range storedPeers {
 		munPeer := sp.ToMuninnPeer()
@@ -392,17 +448,24 @@ func New(username string, muninnClient *muninn.Client, dbPath string, opts ...Me
 		m.peers = append(m.peers, munPeer)
 	}
 
-	m.startBackground(m.rtcReconnectLoop)
+	if rnsNetwork == nil {
+		m.startBackground(m.rtcReconnectLoop)
+	} else {
+		m.startBackground(m.rnsMonitor)
+	}
 	m.startBackground(m.heartbeatLoop)
 	m.startBackground(m.groupRefreshLoop)
 	m.startBackground(m.peerRefreshLoop)
-	m.startBackground(m.signalPollLoop)
+	if rnsNetwork == nil {
+		m.startBackground(m.signalPollLoop)
+	}
 	m.startBackground(m.processRTCMessages)
 	m.startBackground(m.pendingChunkLoop)
 	m.startBackground(m.fileDownloadLoop)
 	m.startBackground(m.chunkCleanupLoop)
 	m.async.trySubmit(m.resumeFileDownloads)
 
+	initialized = true
 	return m, nil
 }
 
@@ -454,7 +517,7 @@ func (m *Messenger) Register() error {
 	key := m.Username + ":" + sign
 	m.registeredMu.Lock()
 	var err error
-	if m.registeredMap[key] == true {
+	if m.registeredMap[key] == true && m.rnsNetwork == nil {
 		req := &muninn.RefreshRequest{
 			ID:           m.ID,
 			Login:        m.Username,
@@ -481,6 +544,9 @@ func (m *Messenger) Register() error {
 		SignatureKey:  sign,
 		TTLSeconds:    peerTTLSeconds,
 		PeerFlag:      m.peerFlag,
+	}
+	if m.rnsNetwork != nil {
+		signRNSRegistration(req, m.signPrivate)
 	}
 	err = m.muninnClient.Register(m.ctx, req)
 	if err == nil {
@@ -835,6 +901,11 @@ func (m *Messenger) SaveConfig(cfg *config.Config) error {
 	if len(addresses) == 0 {
 		return ErrMuninnAddressRequired
 	}
+	for _, address := range addresses {
+		if strings.HasPrefix(address, "rns://") != strings.HasPrefix(addresses[0], "rns://") {
+			return fmt.Errorf("cannot mix RNS and HTTP Muninn servers")
+		}
+	}
 	saved.MuninnAddr = addresses[0]
 	saved.MuninnServers = addresses[1:]
 	saved.MuninnICE, err = normalizeMuninnICE(saved.MuninnICE, addresses)
@@ -849,7 +920,7 @@ func (m *Messenger) SaveConfig(cfg *config.Config) error {
 	m.appConfig = saved
 	// A replacement excluding the active server takes effect on recreation.
 	// Do not reinsert a server that the user explicitly removed.
-	if m.muninnClient != nil && containsMuninn(saved, m.muninnClient.BaseURL()) {
+	if m.muninnClient != nil && (m.rnsNetwork != nil) == strings.HasPrefix(addresses[0], "rns://") && containsMuninn(saved, m.muninnClient.BaseURL()) {
 		m.muninnClient.SetServers(addresses)
 		m.applyMuninnICE(saved, m.muninnClient.BaseURL())
 	}
@@ -891,7 +962,9 @@ func (m *Messenger) Shutdown() {
 		delCtx, delCancel := context.WithTimeout(context.Background(), 3*time.Second)
 		defer delCancel()
 		m.muninnClient.Delete(delCtx, m.ID)
-		m.wsClient.Close()
+		if m.wsClient != nil {
+			m.wsClient.Close()
+		}
 		m.rtcManager.CloseAll()
 		m.backgroundWG.Wait()
 		m.async.wait()

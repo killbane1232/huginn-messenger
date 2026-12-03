@@ -11,6 +11,8 @@ import (
 )
 
 type Config struct {
+	Stdio         bool                 `json:"-"`
+	RNSConfig     string               `json:"rns_config,omitempty"`
 	MuninnICE     map[string]ICEConfig `json:"muninn_ice,omitempty"`
 	MuninnServers []string             `json:"muninn_servers,omitempty"`
 	MuninnAddr    string               `json:"muninn"`
@@ -49,6 +51,8 @@ func Parse() *Config {
 		known = v
 	}
 	flag.StringVar(&known, "muninn-servers", known, "comma-separated Muninn mesh discovery hints")
+	flag.StringVar(&c.RNSConfig, "rns-config", c.RNSConfig, "path to native RNS config file")
+	flag.BoolVar(&c.Stdio, "stdio", false, "serve local JSON commands on stdin/stdout")
 	flag.Parse()
 	c.MuninnServers = nil
 	for _, address := range strings.Split(known, ",") {

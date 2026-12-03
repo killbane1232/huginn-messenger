@@ -27,3 +27,10 @@ build.sh
 libhuginn_messenger.h
 libhuginn_messenger.so
 dist/
+
+# Reticulum Go state and build artifacts
+dist/
+var/
+/rns/
+*.db.rns/
+network-report/

@@ -1,302 +1,131 @@
-# Huginn Messenger — Go core
+# Huginn core — HTTP/WebRTC и Reticulum
 
-Go-ядро P2P-мессенджера Huginn. Проект собирается как shared library для
-Flutter-клиента из родительского репозитория. `main.go` также позволяет
-запустить ядро без UI для разработки и диагностики.
+`main` поддерживает HTTP/WebRTC и нативный Go Reticulum с прежним C ABI.
+SQLite, аккаунты, группы, файлы и очереди доставки сохраняются. HTTP URL выбирает
+прежний транспорт, `rns://` вместе с `--rns-config` — Reticulum. Стандартные
+Docker-сборки и релизы `v*` сохранены; RNS-образ собирается из `Dockerfile.rns`.
+Python runtime не нужен; предыдущий прототип остаётся в истории Git.
 
-Muninn используется как directory/signaling service и реестр метаданных
-офлайн-чанков. Текст и файлы передаются между Huginn-пирами по WebRTC и не
-хранятся в Muninn.
+## Сборка и запуск
 
-## Возможности
+Нужен Go 1.27.4 или новее; для shared library также C compiler.
 
-- E2E-шифрование: X25519, AES-256-GCM и Ed25519;
-- прямые P2P-соединения через WebRTC DataChannel;
-- WebSocket-сигналинг через Muninn с optional HTTP polling fallback;
-- резервная и офлайн-доставка зашифрованными чанками через storage-пиры;
-- личные и групповые чаты;
-- передача файлов и фоновое восстановление вложений;
-- локальное SQLite-хранилище;
-- relogin с переносом идентичности, истории, контактов и групп;
-- C ABI для Flutter/Dart FFI.
+```sh
+make build
+make library
+mkdir -p var/alice
+cp examples/rns/client.conf var/alice/config
+./dist/huginn-core --username alice --db var/alice/core.db \
+  --muninn rns://DESTINATION_FROM_MUNINN \
+  --rns-config var/alice/config --peer-flag thick --stdio
+```
+
+В client config укажите TCP-адрес доступного RNS узла. `--rns-config` — путь к
+**файлу** конфигурации. Identity клиента сохраняется в `<db>.rns/identity`,
+RNS config и его путь сохраняются вместе с настройками core. При переходе со
+старой Go БД аккаунт и история сохраняются, device peer ID становится RNS hash.
+Не запускайте два процесса с одной БД или одним каталогом состояния RNS.
+
+Локальный `--stdio` принимает JSON lines; без него процесс работает как daemon.
+Ответы содержат тот же `id`, `result` или `error`. Диагностика пишется в stderr.
+
+```json
+{"id":"1","op":"info"}
+{"id":"2","op":"peers","text":"bob"}
+{"id":"3","op":"send","to":"bob:BASE64_SIGNING_KEY","text":"Привет"}
+{"id":"4","op":"history","to":"bob:BASE64_SIGNING_KEY"}
+```
+
+Для `send` доступны `files: ["/absolute/path"]` и `ttl` в секундах.
+`group-create` принимает `text` (название); `group-invite` — `group` (UID) и `to`.
+`groups` возвращает группы. Успешный `send` означает запись в локальную очередь.
+
+Экспорты C ABI сохранены. `messenger_create_with_config` принимает, например:
+
+```json
+{"username":"alice","muninn":"rns://DESTINATION_FROM_MUNINN","rns_config":"/absolute/path/config","peer_flag":"thick"}
+```
+
+Изменение RNS config требует перезапуска экземпляра core. Flutter UI в этом
+репозитории не менялся; интеграцию и упаковку Android следует проверять отдельно.
+Linux shared libraries выпускаются CI; `make library` собирает библиотеку для
+текущей системы. HTTP Muninn URL явно включает прежний транспорт; смешивать
+HTTP и RNS адреса в одном экземпляре нельзя.
 
 ## Архитектура
 
-```mermaid
-flowchart TB
-    UI[Flutter UI<br/>Dart FFI]
-    Core[Huginn Go core]
-    DB[(SQLite)]
-    Muninn[Muninn<br/>REST + WebSocket signaling]
-    Peer[Other Huginn peer<br/>WebRTC DataChannel]
-    Storage[Storage peers<br/>encrypted chunks]
+Нативный стек `git.quad4.io/reticulum/Reticulum-Go` закреплён в `go.mod` на
+`v1.6.2-0.20261127101334-de8050d9c42b`, с локальным исправлением двойного
+TCP reader в `third_party/reticulum-go` (см. `HUGINN.md`). Он встроен в Go-процесс; `rnsd`, Python,
+LXMF и sidecar не требуются. Это экспериментальная реализация Reticulum:
+проверяйте совместимость с конкретной сетью и интерфейсами перед эксплуатацией.
 
-    UI <--> Core
-    Core <--> DB
-    Core <--> Muninn
-    Core <--> Peer
-    Core <--> Storage
+Сеть использует RNS identity, announce, path discovery, authenticated Links и
+request/response Resources. Сервисы: `muninn.api.v1` и `huginn.peer.v1`.
+В RNS-режиме нет HTTP-сокета, WebSocket, ICE/STUN/TURN или WebRTC-трафика.
+`net/http` остаётся внутренним интерфейсом для существующих обработчиков Muninn.
+В одном процессе поддерживается один RNS core (реестры стека глобальные).
+
+Flutter передаёт `replace_existing: true` в `messenger_create_with_config`:
+ядро закрывает прежний экземпляр **той же БД** до создания нового. Это позволяет
+восстановиться после пересоздания Flutter engine, когда Android оставил процесс
+с Go-ядром работающим, а Dart потерял handle. Другие БД не закрываются; вызовы
+без флага сохраняют прежнее поведение. Повторный destroy старого handle безопасен.
+RPC ограничен 4 MiB и таймаутом 30 секунд; для очень медленных каналов потребуется
+адаптация таймаутов и объёма запросов каталога.
+
+Собственная доставка — существующий протокол Huginn: E2E-конверты, подписи,
+зашифрованные чанки, durable outbox, хранение у других клиентов и подтверждение
+после записи в SQLite. Muninn хранит каталог и метаданные размещения чанков.
+Для получения при выключенном отправителе нужен доступный storage peer, на
+котором ранее подтверждено размещение. RNS ACK постановки в обработку сам по
+себе не означает сохранение сообщения.
+
+Старый HTTP mesh Muninn в RNS-режиме отключён. RNS transport nodes маршрутизируют
+пакеты; автоматическая репликация каталогов нескольких Muninn пока не реализована.
+У всех участников этого варианта должен быть общий каталог Muninn. Python mailbox
+и формат БД предыдущего прототипа не используются и не мигрируются.
+
+## Проверка
+
+```sh
+go test ./...
+RNS_INTEGRATION=1 go test -timeout 3m ./internal/rnsnet
 ```
 
-Подробные последовательности и фоновые процессы описаны в
-[`docs/architecture.md`](docs/architecture.md). Архитектура Flutter-оболочки
-описана в [`../../docs/flutter-application.md`](../../docs/flutter-application.md).
+Сетевой тест запускает отдельные Go-процессы на loopback: RPC 128 KiB, обратный
+вызов, повторное использование Link и сохранение identity. Для полной проверки
+обоих репозиториев после `make build`:
 
-## Требования
-
-- Go 1.25 или новее;
-- запущенный Muninn;
-- доступные UDP/TCP-маршруты для WebRTC.
-
-## Запуск headless-ядра
-
-Сначала запустите Muninn из соседнего репозитория:
-
-```bash
-cd /path/to/muninn
-go run .
+```sh
+go run ./scripts/rns-lab \
+  --muninn /absolute/path/to/muninn/dist/muninn-rns \
+  --core /absolute/path/to/huginn-messenger/dist/huginn-core
 ```
 
-Затем соберите и запустите Huginn:
+Лаборатория создаёт три RNS transport node в цепочке и три клиента, проверяет
+каталог, сообщения, файл 128 KiB, offline с выключенным отправителем и перезапуск.
+Логи и `report.json` сохраняются в напечатанной временной директории.
 
-```bash
-cd /path/to/huginn-messenger
-go build -o huginn-messenger .
+## Независимые релизы
 
-./huginn-messenger \
-  --username alice \
-  --muninn http://localhost:8080 \
-  --db alice.db
+Ветка `reticulum`, версия в `RNS_VERSION`, теги только `rns-v*`.
+`main`, его `VERSION`, теги `v*` и workflow независимы. CI проверяет Go-тесты и
+нативный RPC, собирает Linux amd64/arm64 архивы с SHA256SUMS. Huginn дополнительно
+включает shared library и C header. GitHub Release помечен prerelease и
+`latest=false`. Контейнеры: `ghcr.io/<owner>/<repository>-rns:edge` и `:rns-v0.2.0`.
+
+После изменения `RNS_VERSION` и коммита:
+
+```sh
+git push -u origin reticulum
+git tag rns-v0.2.0
+git push origin rns-v0.2.0
 ```
 
-Процесс регистрирует пира в Muninn и работает без пользовательского
-интерфейса. При пустом username создаётся временное UUID-имя.
+CI требует, чтобы commit тега принадлежал `origin/reticulum`, а версия совпадала.
+Внешние secrets не нужны: Actions использует `contents: write` для release и
+`packages: write` для GHCR. Сам этот checkout ничего не публикует.
 
-### Флаги
-
-| Флаг | Значение по умолчанию | Назначение |
-|---|---|---|
-| `--username` | UUID при пустом значении | Login пользователя |
-| `--muninn-servers` | `MUNINN_SERVERS` / config | Кандидаты Muninn для автоматического выбора, через запятую |
-| `--muninn` | `MUNINN_ADDR`, затем `config.conf` / SQLite | Адрес Muninn, без встроенного сервера |
-| `--db` | `huginn.db` | Путь к SQLite |
-| `--chunk-ttl` | `1w` | TTL чанков: `1d`, `1w` или `1m` |
-| `--peer-flag` | `thin` | Класс storage-пира: `thin`, `thick`, `very_thick` |
-
-Конфигурация также читается из `config.conf`. Устаревшие глобальные поля TURN
-заменены локальными профилями `muninn_ice`, привязанными к адресу Muninn.
-
-## STUN/TURN для каждого Muninn
-
-`muninn_ice` — объект, ключами которого служат HTTP(S) origins из списка серверов:
-
-```json
-{
-  "muninn_servers": ["https://muninn.example.org"],
-  "muninn_ice": {
-    "https://muninn.example.org": {
-      "stun_urls": ["stun:muninn.example.org:3478"],
-      "turn_urls": ["turns:muninn.example.org:5349?transport=tcp"],
-      "turn_username": "your-user",
-      "turn_password": "your-password"
-    }
-  }
-}
-```
-
-Профиль выбранного Muninn задаёт ICE для новых WebRTC-соединений. При переключении
-профиль обновляется без разрыва уже работающих P2P-соединений. Неверные URI и TURN
-без учётных данных отклоняются до сохранения; пустые списки отключают STUN/TURN.
-Общего жёстко заданного relay больше нет. Миграция сохраняет прежние настройки
-только для публичного `https://muninn.evil-bread.ru`, если он присутствует в базе.
-
-Профили сохраняются в SQLite и передаются локально через C ABI. В Muninn
-регистрацию и mesh discovery попадают только HTTP(S)-адреса, без ICE-паролей.
-Удаление кандидата удаляет и его профиль. Go-клиенты могут использовать
-`messenger.WithMuninnICE(map[string]config.ICEConfig{...})`; явный
-`WithICEServers` переопределяет выбор профиля и сохраняется при переключении Muninn.
-
-## Несколько Muninn
-
-Клиент выбирает один активный Muninn из основного адреса и известных
-`muninn_servers`. Все рабочие HTTP-запросы, регистрация и WebSocket-сигналинг
-идут только через этот сервер. Если он включает mesh, поиск, сигналинг и
-офлайн-метаданные охватывают пользователей других участников сети. Обновление C ABI или Flutter UI для самого обмена не требуется;
-старые клиенты работают через серверные seeds.
-
-Чтобы задать кандидатов для выбора и познакомить серверы при регистрации,
-передайте известные адреса:
-
-```bash
-./huginn-messenger --username alice --muninn https://muninn-a.example.org \
-  --muninn-servers https://muninn-b.example.org,https://muninn-c.example.org
-```
-
-Также поддерживаются `MUNINN_SERVERS` и массив `muninn_servers` в `config.conf`
-или сохранённом конфиге. Ядро отправляет их в `POST /api/v1/peers`, хранит в SQLite
-и поддерживает запуск только со списком, без отдельного `muninn`.
-Явный список заменяет сохранённых кандидатов; удалённые адреса не восстанавливаются.
-Go-интеграции могут
-использовать `messenger.WithMuninnServers([]string{...})` или поле
-`muninn.RegisterRequest.MuninnServers`. Клиент передаёт не более 16 уникальных
-адресов, исключая свой текущий сервер. Mesh-секрет клиенту не нужен: режим и
-членство проверяются серверами.
-
-Flutter передаёт полный конфиг через `messenger_create_with_config(jsonConfig, dbPath)`
-до первого выбора и регистрации. При отсутствии адреса и списка загружается SQLite;
-код `-4` означает, что серверы ещё не заданы. Старые C ABI entry points сохранены,
-их три устаревших аргумента игнорируются. После изменения списка через
-`messenger_save_config` клиент пересоздаёт native-инстанс.
-Адреса проверяются как HTTP(S) origins; некорректный список или более 17 уникальных
-серверов отклоняются до подключения и сохранения.
-
-Выбор выполняется перед запуском соединений и затем при разрыве WebSocket с
-активным сервером. Пока WebSocket подключён, периодических проверок кандидатов
-нет; ошибки HTTP сами по себе не запускают смену сервера. Только
-служебные `GET /health` идут к другим кандидатам: по два замера успешного ответа
-`{"status":"ok"}`, с таймаутом 1 секунда на замер. Между проверками время ответа
-сглаживается: 70% предыдущей оценки + 30% нового измерения. Выбирается наименьшая
-задержка среди исправных серверов. При одном адресе дополнительных проб нет.
-
-После разрыва клиент заново сравнивает кандидатов без минимального времени
-удержания сервера и порога улучшения задержки. Прежний сервер может остаться
-выбранным, если он исправен и всё ещё самый быстрый. Если WebSocket не удаётся
-подключить, кандидат исключается из выбора на минуту, даже когда `/health`
-отвечает успешно. Успешное переподключение снимает это ограничение. Пока связи
-нет, попытки выбора и подключения повторяются с паузой 5 секунд; частые разрывы
-также не запускают проверки чаще раза в 5 секунд. Если альтернатив нет, клиент
-продолжает подключаться к прежнему серверу. Отмена запроса пользователем не
-считается сбоем сервера.
-
-При переключении ядро дожидается завершения рабочих запросов, закрывает прежний
-WebSocket, регистрирует свой endpoint и группы на выбранном Muninn, затем
-переподключает сигналинг. Неудачная регистрация оставляет прежний выбор и
-исключает кандидата из выбора на минуту. Рабочий запрос, завершившийся ошибкой,
-не повторяется автоматически на другом сервере; повторы выполняют существующие
-очереди доставки. HTTP redirect не может незаметно перенаправить запрос к другому
-серверу.
-
-Прежняя регистрация не удаляется автоматически и истекает по TTL. Обновлённый
-Muninn при одинаковом endpoint ID выбирает сервер с активным WebSocket и при
-подключении собирает ожидающие сигналы из mesh. Для такого переноса без удаления
-старых записей обновите Muninn участников сети. Все кандидаты должны принадлежать
-одной сети, чтобы история metadata оставалась доступной после смены сервера.
-
-Выбранный адрес сохраняется в SQLite и возвращается через `messenger_get_config`;
-остальные адреса сохраняются как кандидаты. `messenger_save_config` принимает
-необязательный массив `muninn_servers`; C ABI не изменён. Для прямого использования
-Go HTTP-клиента доступны `Client.SetServers`, `Client.SelectFastest`,
-`Client.SelectAfterDisconnect` и связанный `NewSelectedWSClient`; в `Messenger`
-проверка при разрыве и повторное подключение включены автоматически.
-
-## Как доставляются сообщения
-
-### Сигналинг
-
-Клиент подключается к `ws://<muninn>/api/v1/ws?peer_id=<id>` либо к `wss://`
-для HTTPS. Через JSON-RPC-подобные сообщения `connect_to_peer` и
-`signal_relay` передаются SDP offer/answer. При `messenger.WithPoll()` доступен
-HTTP fallback через:
-
-- `POST /api/v1/peers/{id}/signals`;
-- `GET /api/v1/peers/{id}/signals` с polling каждые 500 мс.
-
-Обычный headless/FFI startup не включает `WithPoll`: если WebSocket временно
-недоступен, исходящий сигнал можно поставить через HTTP, но target получит его
-после восстановления WebSocket-соединения.
-
-После согласования соединения Muninn больше не участвует в передаче payload.
-
-### Онлайн-доставка
-
-До успешного ответа на отправку ядро проверяет получателя и файлы, шифрует
-payload и одной транзакцией сохраняет сообщение и очередь всех его чанков в
-SQLite. Ошибки подготовки возвращаются вызывающей стороне. Успех означает
-приём в локальную очередь, а не подтверждение доставки получателю.
-
-Доставка выполняется в фоне. Для текста ядро до пяти секунд ожидает открытый
-WebRTC DataChannel; офлайн-представление уже сохранено как резервный путь.
-
-### Офлайн-доставка и файлы
-
-Payload разбивается на части по 1024 байта. Каждая часть шифруется и
-подписывается, сохраняется локально, регистрируется в Muninn и по возможности
-реплицируется на quality-ranked storage-пиры. Получатель запрашивает метаданные:
-
-```text
-GET /api/v1/recipient/chunks?recipient_id=<key>&date_from=<unix>
-```
-
-Данные чанков забираются непосредственно у Huginn-пиров по WebRTC. После
-проверки хэшей и подписей сообщение восстанавливается и сохраняется в SQLite.
-
-Очередь текста и вложений переживает перезапуск и повторяет регистрацию в
-Muninn, даже если других storage-пиров нет. Копия считается размещённой только
-после `chunk_store_ack`, подтверждающего запись на storage-пире. Старые ядра
-принимают чанки, но не присылают ACK: отправитель продолжает повторы до TTL.
-Исходные чанки сохраняются до TTL, включая уже подтверждённые копии.
-
-Неудачное получение или расшифровка сохраняется в SQLite для повтора независимо
-от курсора опроса. Миграция 011 сбрасывает старые отметки размещения и курсор,
-чтобы повторно проверить доступные манифесты; история защищена от дублей по ID.
-
-## Flutter UI и real-time события
-
-Flutter-клиент вызывает функции из
-`bridge.go` через Dart FFI и получает события `peers`, `message`, `file_ready` и `muninn_connection`
-через `messenger_get_event`.
-
-`muninn_connection` содержит `data.state`: `connecting` или `connected`.
-Bridge отслеживает фактическое состояние signaling WebSocket каждые 250 мс,
-без дополнительных сетевых запросов, и отправляет начальное состояние и его
-изменения. При переполнении очереди отправка актуального состояния повторяется.
-`Messenger.IsMuninnConnected()` позволяет Go-клиентам читать тот же статус.
-
-## Структура проекта
-
-```text
-main.go                         headless entry point
-bridge.go                       exported C ABI and Flutter event queue
-internal/config/                CLI and persisted configuration
-internal/crypto/                encryption, key exchange and signatures
-internal/chunk/                 1 KiB chunk envelopes and reassembly
-internal/webrtc/                P2P WebRTC manager and DataChannel protocol
-internal/muninn/                Muninn REST and WebSocket clients
-internal/messenger/             delivery, groups, files and relogin
-internal/store/                 SQLite store and migrations
-docs/architecture.md            detailed protocol diagrams
-```
-
-## Shared library для Flutter
-
-```bash
-make library
-```
-
-Результат находится в `dist/linux_<arch>/`. `make package-library` дополнительно
-создаёт версионированный архив с `.so`, C-заголовком и `SHA256SUMS`.
-
-Контрактом служат экспортированные функции в `bridge.go`. При его изменении
-нужно синхронно обновить C-заголовок и Dart FFI-обёртку родительского
-Flutter-проекта.
-
-## Тесты
-
-```bash
-GOCACHE=/tmp/huginmunin-messenger-go-cache go test ./...
-```
-
-Интеграционные тесты используют локальные HTTP/WebSocket listeners, поэтому
-среда запуска должна разрешать loopback-соединения.
-
-### Адрес Muninn через C ABI
-
-`messenger_create` и `messenger_create_with_peer_flag` используют явно переданный
-адрес с приоритетом над SQLite. Пустой адрес загружает сохранённый `muninn`
-до создания HTTP и WebSocket клиентов. Если адрес отсутствует, возвращается
-`-4`; подключения к серверу по умолчанию нет. Бот всегда передаёт `MUNINN_ADDR`.
-Сигнатуры этих экспортов сохранены.
-
-Flutter использует `messenger_create_with_config` и при коде `-4` повторяет
-создание с полным списком из `assets/config.json`. Новый экспорт принимает
-JSON-конфигурацию и путь SQLite; для него нужна обновлённая сборка библиотеки.
+Старые инструкции: [README.webrtc.md](README.webrtc.md). Стандартный workflow `.github/workflows/build.yml` работает на `main`;
+отдельный `.github/workflows/reticulum.yml` сохраняет RNS prerelease-канал.

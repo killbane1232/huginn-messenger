@@ -5,7 +5,7 @@ DIST_DIR ?= dist
 LIBRARY_DIR := $(DIST_DIR)/linux_$(GOARCH)
 LIBRARY_ARCHIVE := $(DIST_DIR)/huginn-messenger_$(VERSION)_linux_$(GOARCH).tar.gz
 
-.PHONY: all library package-library test clean
+.PHONY: all build library package-library package check-release test clean
 
 all: library
 
@@ -24,3 +24,13 @@ test:
 
 clean:
 	rm -rf $(DIST_DIR)
+
+build:
+	mkdir -p $(DIST_DIR)
+	$(GO) build -trimpath -o $(DIST_DIR)/huginn-core .
+
+check-release:
+	sh scripts/check-rns-release.sh
+
+package:
+	sh scripts/package-rns.sh

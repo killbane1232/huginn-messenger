@@ -113,6 +113,13 @@ func (m *Messenger) registerGroupPeer(gc store.GroupChat) {
 		PeerFlag:      muninn.PeerFlagVeryThick,
 		Fake:          &fake,
 	}
+	if m.rnsNetwork != nil {
+		key, err := crypto.DecodeKey(gc.SignPrivate)
+		if err != nil || len(key) != 64 {
+			return
+		}
+		signRNSRegistration(req, key)
+	}
 	if err := m.muninnClient.Register(m.ctx, req); err != nil {
 		log.Printf("register group peer %s (%s): %v", gc.Name, gc.UID, err)
 	}

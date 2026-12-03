@@ -13,6 +13,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/killbane1232/huginn-messenger/internal/rnsnet"
 )
 
 const (
@@ -74,6 +76,14 @@ func (c *Client) do(req *http.Request) (*http.Response, error) {
 }
 
 func canonicalServer(raw string) (string, error) {
+	if strings.HasPrefix(strings.TrimSpace(raw), "rns://") {
+		address, err := rnsnet.ParseAddress(raw)
+		if err != nil {
+			return "", err
+		}
+		return "rns://" + address, nil
+	}
+
 	u, err := url.Parse(strings.TrimSpace(raw))
 	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" || u.User != nil || u.RawQuery != "" || u.ForceQuery || strings.Contains(raw, "#") || (u.Path != "" && u.Path != "/") {
 		return "", fmt.Errorf("invalid Muninn origin")
@@ -300,7 +310,12 @@ func (c *Client) selectFastest(ctx context.Context, disconnected bool) (bool, er
 func (c *Client) probe(ctx context.Context, address string) (time.Duration, error) {
 	var total time.Duration
 	for i := 0; i < 2; i++ {
-		attempt, stop := context.WithTimeout(ctx, probeTimeout)
+		attempt, stop := context.WithTimeout(ctx, func() time.Duration {
+			if strings.HasPrefix(address, "rns://") {
+				return 15 * time.Second
+			}
+			return probeTimeout
+		}())
 		req, err := http.NewRequestWithContext(attempt, http.MethodGet, address+"/health", nil)
 		if err != nil {
 			stop()
