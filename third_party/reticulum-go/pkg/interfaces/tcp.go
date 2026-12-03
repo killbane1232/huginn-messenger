@@ -34,7 +34,6 @@ type TCPClientInterface struct {
 	tunnelID          []byte
 	synthesizeTunnel  func(TunnelPeer)
 	txFrame           []byte
-	readBuf           []byte
 
 	AutoconnectHash   []byte
 	AutoconnectSource []byte
@@ -119,7 +118,7 @@ func (tc *TCPClientInterface) onConnected(conn net.Conn) {
 	if tc.WantsTunnel() && synth != nil {
 		synth(tc)
 	}
-	go tc.readLoop()
+	go tc.readConnection(conn)
 }
 
 func (tc *TCPClientInterface) initReconnectDriver() {
@@ -256,18 +255,15 @@ func (tc *TCPClientInterface) ProcessOutgoing(data []byte) error {
 		return fmt.Errorf("connection closed")
 	}
 
-	_, err := conn.Write(frame)
+	// A suspended host can retain a socket whose peer is no longer reachable.
+	// Bound each frame write so link teardown and core shutdown can complete.
+	err := conn.SetWriteDeadline(time.Now().Add(15 * time.Second))
+	if err == nil {
+		_, err = conn.Write(frame)
+	}
 	if err != nil {
 		debug.Log(debug.DebugVerbose, "TCP interface write failed", "name", tc.Name, "error", err)
-		tc.Mutex.Lock()
-		tc.Online = false
-		initiator := tc.initiator
-		detached := tc.Detached
-		tc.Mutex.Unlock()
-		if initiator && !detached && tc.reconnect != nil {
-			tc.teardownConn()
-			tc.reconnect.notifyFailure()
-		}
+		tc.connectionFailed(conn)
 	}
 	return err
 }
@@ -296,6 +292,16 @@ func (tc *TCPClientInterface) Send(data []byte, address string) error {
 }
 
 func (tc *TCPClientInterface) readLoop() {
+	tc.Mutex.RLock()
+	conn := tc.conn
+	tc.Mutex.RUnlock()
+	tc.readConnection(conn)
+}
+
+func (tc *TCPClientInterface) readConnection(conn net.Conn) {
+	if conn == nil {
+		return
+	}
 	var feed func([]byte)
 	// Decoder is local to this readLoop so overlapping reconnect loops cannot
 	// race on a shared assembler (feed/reset across connections).
@@ -306,19 +312,15 @@ func (tc *TCPClientInterface) readLoop() {
 		decoder := newTCPHDLCStreamDecoder(tc.MTU, tc.handlePacket)
 		feed = decoder.feed
 	}
-	n := streamReadSize(tc.MTU)
-	if cap(tc.readBuf) < n {
-		tc.readBuf = make([]byte, n)
-	}
-	buffer := tc.readBuf[:n]
+	buffer := make([]byte, streamReadSize(tc.MTU))
 
 	for {
 		tc.Mutex.RLock()
-		conn := tc.conn
 		done := tc.done
+		current := tc.conn == conn
 		tc.Mutex.RUnlock()
 
-		if conn == nil {
+		if !current {
 			return
 		}
 
@@ -329,44 +331,36 @@ func (tc *TCPClientInterface) readLoop() {
 		}
 
 		n, err := conn.Read(buffer)
-		if n == 0 {
-			if err != nil {
-				tc.Mutex.Lock()
-				tc.Online = false
-				detached := tc.Detached
-				initiator := tc.initiator
-				tc.Mutex.Unlock()
-
-				if initiator && !detached {
-					tc.teardownConn()
-					if tc.reconnect != nil {
-						tc.reconnect.notifyFailure()
-					}
-				} else {
-					tc.teardown()
-				}
-				return
-			}
-			continue
+		if n > 0 {
+			feed(buffer[:n])
 		}
-		feed(buffer[:n])
 		if err != nil {
-			tc.Mutex.Lock()
-			tc.Online = false
-			detached := tc.Detached
-			initiator := tc.initiator
-			tc.Mutex.Unlock()
-
-			if initiator && !detached {
-				tc.teardownConn()
-				if tc.reconnect != nil {
-					tc.reconnect.notifyFailure()
-				}
-			} else {
-				tc.teardown()
-			}
+			tc.connectionFailed(conn)
 			return
 		}
+	}
+}
+
+// Read and write failures can arrive after a replacement socket is installed.
+// Only the owner of the current socket may mark it offline or request a retry.
+func (tc *TCPClientInterface) connectionFailed(conn net.Conn) {
+	tc.Mutex.Lock()
+	if tc.conn != conn {
+		tc.Mutex.Unlock()
+		return
+	}
+	tc.conn = nil
+	tc.Online = false
+	retry := tc.initiator && !tc.Detached
+	driver := tc.reconnect
+	if !retry {
+		tc.In = false
+		tc.Out = false
+	}
+	tc.Mutex.Unlock()
+	_ = conn.Close()
+	if retry && driver != nil {
+		driver.notifyFailure()
 	}
 }
 

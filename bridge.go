@@ -35,6 +35,9 @@ var (
 	instances   = make(map[int64]*instance)
 	instancesMu sync.Mutex
 	nextID      int64 = 1
+	// Reticulum has process-wide state. A recreated Flutter engine must finish
+	// retiring its old database owner before a new core can acquire that state.
+	instanceLifecycleMu sync.Mutex
 )
 
 func getInstance(handle int64) *instance {
@@ -76,14 +79,23 @@ func messenger_create_with_peer_flag(username, muninnAddr, dbPath, chunkTTL, res
 //
 //export messenger_create_with_config
 func messenger_create_with_config(jsonConfig, dbPath *C.char) C.long {
-	var cfg config.Config
+	var cfg struct {
+		config.Config
+		ReplaceExisting bool `json:"replace_existing"`
+	}
 	if err := json.Unmarshal([]byte(C.GoString(jsonConfig)), &cfg); err != nil {
 		return -3
 	}
-	return createMessenger(cfg.Username, cfg.MuninnAddr, C.GoString(dbPath), cfg.ChunkTTL, cfg.PeerFlag, cfg.MuninnServers, cfg.MuninnICE, cfg.RNSConfig)
+	return createMessengerOwned(cfg.ReplaceExisting, cfg.Username, cfg.MuninnAddr, C.GoString(dbPath), cfg.ChunkTTL, cfg.PeerFlag, cfg.MuninnServers, cfg.MuninnICE, cfg.RNSConfig)
 }
 
 func createMessenger(goUser, goMuninn, goDB, goTTL, requestedPeerFlag string, servers []string, profiles map[string]config.ICEConfig, rnsConfigs ...string) C.long {
+	return createMessengerOwned(false, goUser, goMuninn, goDB, goTTL, requestedPeerFlag, servers, profiles, rnsConfigs...)
+}
+
+func createMessengerOwned(replaceExisting bool, goUser, goMuninn, goDB, goTTL, requestedPeerFlag string, servers []string, profiles map[string]config.ICEConfig, rnsConfigs ...string) C.long {
+	instanceLifecycleMu.Lock()
+	defer instanceLifecycleMu.Unlock()
 	if goUser == "" {
 		return -1
 	}
@@ -101,6 +113,21 @@ func createMessenger(goUser, goMuninn, goDB, goTTL, requestedPeerFlag string, se
 	absDB, err := filepath.Abs(goDB)
 	if err == nil {
 		goDB = absDB
+	}
+	if replaceExisting {
+		// Opt-in ownership transfer is scoped to this database; another client's
+		// database must never be stopped by a Flutter engine restart.
+		instancesMu.Lock()
+		var previous []int64
+		for handle, inst := range instances {
+			if inst.cfg.DBPath == goDB {
+				previous = append(previous, handle)
+			}
+		}
+		instancesMu.Unlock()
+		for _, handle := range previous {
+			destroyInstance(handle)
+		}
 	}
 
 	cfg := &config.Config{
@@ -274,14 +301,20 @@ func (inst *instance) pushEvent(typ string, data json.RawMessage) bool {
 
 //export messenger_destroy
 func messenger_destroy(handle C.long) {
-	h := int64(handle)
-	inst := getInstance(h)
+	instanceLifecycleMu.Lock()
+	defer instanceLifecycleMu.Unlock()
+	destroyInstance(int64(handle))
+}
+
+// Caller holds instanceLifecycleMu. Removing first makes stale destroys harmless.
+func destroyInstance(handle int64) {
+	inst := getInstance(handle)
 	if inst == nil {
 		return
 	}
+	removeInstance(handle)
 	close(inst.done)
 	inst.m.Shutdown()
-	removeInstance(h)
 }
 
 //export messenger_get_me

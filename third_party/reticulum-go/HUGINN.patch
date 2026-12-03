@@ -1,14 +1,140 @@
 --- a/pkg/interfaces/tcp.go
 +++ b/pkg/interfaces/tcp.go
-@@ -167,8 +167,10 @@
- 	}
- 
- 	if tc.conn != nil {
+@@ -37 +36,0 @@
+-	readBuf           []byte
+@@ -122 +121 @@
+-	go tc.readLoop()
++	go tc.readConnection(conn)
+@@ -169,0 +169,3 @@
 +		// onConnected owns the sole reader for an established socket. Start
 +		// can run after construction's dial has completed; launching another
 +		// reader splits HDLC frames and races on readBuf.
- 		tc.Online = true
+@@ -171 +172,0 @@
 -		go tc.readLoop()
- 		tc.Mutex.Unlock()
- 		return nil
- 	}
+@@ -257 +258,6 @@
+-	_, err := conn.Write(frame)
++	// A suspended host can retain a socket whose peer is no longer reachable.
++	// Bound each frame write so link teardown and core shutdown can complete.
++	err := conn.SetWriteDeadline(time.Now().Add(15 * time.Second))
++	if err == nil {
++		_, err = conn.Write(frame)
++	}
+@@ -260,9 +266 @@
+-		tc.Mutex.Lock()
+-		tc.Online = false
+-		initiator := tc.initiator
+-		detached := tc.Detached
+-		tc.Mutex.Unlock()
+-		if initiator && !detached && tc.reconnect != nil {
+-			tc.teardownConn()
+-			tc.reconnect.notifyFailure()
+-		}
++		tc.connectionFailed(conn)
+@@ -296,0 +295,10 @@
++	tc.Mutex.RLock()
++	conn := tc.conn
++	tc.Mutex.RUnlock()
++	tc.readConnection(conn)
++}
++
++func (tc *TCPClientInterface) readConnection(conn net.Conn) {
++	if conn == nil {
++		return
++	}
+@@ -307,5 +315 @@
+-	n := streamReadSize(tc.MTU)
+-	if cap(tc.readBuf) < n {
+-		tc.readBuf = make([]byte, n)
+-	}
+-	buffer := tc.readBuf[:n]
++	buffer := make([]byte, streamReadSize(tc.MTU))
+@@ -315 +318,0 @@
+-		conn := tc.conn
+@@ -316,0 +320 @@
++		current := tc.conn == conn
+@@ -319 +323 @@
+-		if conn == nil {
++		if !current {
+@@ -330,21 +334,3 @@
+-		if n == 0 {
+-			if err != nil {
+-				tc.Mutex.Lock()
+-				tc.Online = false
+-				detached := tc.Detached
+-				initiator := tc.initiator
+-				tc.Mutex.Unlock()
+-
+-				if initiator && !detached {
+-					tc.teardownConn()
+-					if tc.reconnect != nil {
+-						tc.reconnect.notifyFailure()
+-					}
+-				} else {
+-					tc.teardown()
+-				}
+-				return
+-			}
+-			continue
+-		}
+-		feed(buffer[:n])
++		if n > 0 {
++			feed(buffer[:n])
++		}
+@@ -352,14 +338 @@
+-			tc.Mutex.Lock()
+-			tc.Online = false
+-			detached := tc.Detached
+-			initiator := tc.initiator
+-			tc.Mutex.Unlock()
+-
+-			if initiator && !detached {
+-				tc.teardownConn()
+-				if tc.reconnect != nil {
+-					tc.reconnect.notifyFailure()
+-				}
+-			} else {
+-				tc.teardown()
+-			}
++			tc.connectionFailed(conn)
+@@ -367,0 +341,23 @@
++	}
++}
++
++// Read and write failures can arrive after a replacement socket is installed.
++// Only the owner of the current socket may mark it offline or request a retry.
++func (tc *TCPClientInterface) connectionFailed(conn net.Conn) {
++	tc.Mutex.Lock()
++	if tc.conn != conn {
++		tc.Mutex.Unlock()
++		return
++	}
++	tc.conn = nil
++	tc.Online = false
++	retry := tc.initiator && !tc.Detached
++	driver := tc.reconnect
++	if !retry {
++		tc.In = false
++		tc.Out = false
++	}
++	tc.Mutex.Unlock()
++	_ = conn.Close()
++	if retry && driver != nil {
++		driver.notifyFailure()
+--- a/pkg/interfaces/reconnect.go
++++ b/pkg/interfaces/reconnect.go
+@@ -46,0 +47 @@
++	retryPending      bool
+@@ -173 +174,6 @@
+-		rd.mu.Unlock()
++		retry := rd.retryPending
++		rd.retryPending = false
++		rd.mu.Unlock()
++		if retry && !rd.shouldStop() {
++			rd.start()
++		}
+@@ -342,0 +349,5 @@
++	// onConnected can synchronously fail before run clears reconnecting.
++	// Preserve that failure instead of leaving the interface offline forever.
++	if rd.reconnecting {
++		rd.retryPending = true
++	}

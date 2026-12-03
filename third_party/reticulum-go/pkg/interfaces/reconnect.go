@@ -44,6 +44,7 @@ func jitterBackoff(base time.Duration) time.Duration {
 type reconnectDriver struct {
 	mu                sync.Mutex
 	reconnecting      bool
+	retryPending      bool
 	maxReconnectTries int
 	done              chan struct{}
 	dial              func() (net.Conn, error)
@@ -170,7 +171,12 @@ func (rd *reconnectDriver) run(unsub func()) {
 	defer func() {
 		rd.mu.Lock()
 		rd.reconnecting = false
+		retry := rd.retryPending
+		rd.retryPending = false
 		rd.mu.Unlock()
+		if retry && !rd.shouldStop() {
+			rd.start()
+		}
 	}()
 
 	if rd.maxReconnectTries == ReconnectNever {
@@ -340,6 +346,11 @@ func (rd *reconnectDriver) isActive() bool {
 // endpoint-health quarantine.
 func (rd *reconnectDriver) notifyFailure() {
 	rd.mu.Lock()
+	// onConnected can synchronously fail before run clears reconnecting.
+	// Preserve that failure instead of leaving the interface offline forever.
+	if rd.reconnecting {
+		rd.retryPending = true
+	}
 	connAt := rd.connectedAt
 	rd.connectedAt = time.Time{}
 	tr := rd.tracker
