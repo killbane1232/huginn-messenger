@@ -57,7 +57,12 @@ func messageHistoryArgs(peerID string) []any {
 func (s *SQLiteStore) SaveMessage(msg_uid string, login string, senderLogin string, chatID string, data []byte, created_at time.Time) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	result, err := s.db.Exec(`
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	result, err := tx.Exec(`
 		INSERT INTO messages (message_uid, login, sender_login, chat_id, data, created_at, state_updated_at)
 		VALUES (?, ?, ?, ?, ?, ?, ?)`,
 		msg_uid, login, senderLogin, chatID, data, created_at.UnixMicro(), time.Now().UTC().UnixMicro())
@@ -68,7 +73,15 @@ func (s *SQLiteStore) SaveMessage(msg_uid string, login string, senderLogin stri
 	if err == nil && count == 0 {
 		return ErrDeletedMessage
 	}
-	return err
+	if err != nil {
+		return err
+	}
+	// Only newly received messages enter the alert inbox. History imports and
+	// outgoing messages use their own transactions and do not replay alerts.
+	if _, err := tx.Exec(`INSERT OR IGNORE INTO notification_inbox(message_uid) VALUES (?)`, msg_uid); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 func (s *SQLiteStore) GetMessages(peerID string) ([][]byte, error) {

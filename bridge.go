@@ -2,6 +2,7 @@ package main
 
 /*
 #include <stdlib.h>
+void huginn_notify_event(void *callback);
 */
 import "C"
 import (
@@ -20,10 +21,13 @@ import (
 )
 
 type instance struct {
-	m      *messenger.Messenger
-	cfg    *config.Config
-	events chan Event
-	done   chan struct{}
+	m                  *messenger.Messenger
+	cfg                *config.Config
+	events             chan Event
+	done               chan struct{}
+	eventMu            sync.Mutex
+	eventCallback      unsafe.Pointer
+	lastReadConnection string
 }
 
 type Event struct {
@@ -233,14 +237,21 @@ func (inst *instance) eventLoop() {
 	defer inst.m.UnsubscribePeers(peerCh)
 	defer inst.m.UnsubscribeMessages(msgCh)
 	defer inst.m.UnsubscribeFileReady(fileReadyCh)
-	connectionTick := time.NewTicker(250 * time.Millisecond)
-	defer connectionTick.Stop()
+	var connectionTicks <-chan time.Time
+	if !inst.m.IsRNS() {
+		ticker := time.NewTicker(250 * time.Millisecond)
+		defer ticker.Stop()
+		connectionTicks = ticker.C
+	}
 	lastConnection := ""
 	inst.pushConnectionState(&lastConnection)
 
 	for {
 		select {
-		case <-connectionTick.C:
+		case <-connectionTicks:
+			inst.pushConnectionState(&lastConnection)
+
+		case <-inst.m.ConnectionChanges():
 			inst.pushConnectionState(&lastConnection)
 
 		case <-peerCh:
@@ -291,6 +302,12 @@ func (inst *instance) pushConnectionState(last *string) {
 }
 
 func (inst *instance) pushEvent(typ string, data json.RawMessage) bool {
+	inst.eventMu.Lock()
+	defer inst.eventMu.Unlock()
+	// Even a full event queue must wake the durable notification drain.
+	if inst.eventCallback != nil {
+		defer C.huginn_notify_event(inst.eventCallback)
+	}
 	select {
 	case inst.events <- Event{Type: typ, Data: data}:
 		return true
@@ -313,6 +330,9 @@ func destroyInstance(handle int64) {
 		return
 	}
 	removeInstance(handle)
+	inst.eventMu.Lock()
+	inst.eventCallback = nil
+	inst.eventMu.Unlock()
 	close(inst.done)
 	inst.m.Shutdown()
 }
@@ -561,28 +581,66 @@ func messenger_save_config(handle C.long, jsonConfig *C.char) *C.char {
 	return okJSON()
 }
 
+// readEvent repairs a dropped state event once the bounded queue is drained.
+// This needs no periodic sampler in RNS mode.
+func (inst *instance) readEvent() (Event, bool) {
+	inst.eventMu.Lock()
+	defer inst.eventMu.Unlock()
+	select {
+	case evt := <-inst.events:
+		if evt.Type == "muninn_connection" {
+			var data struct {
+				State string `json:"state"`
+			}
+			if json.Unmarshal(evt.Data, &data) == nil {
+				inst.lastReadConnection = data.State
+			}
+		}
+		return evt, true
+	default:
+		state := "connecting"
+		if inst.m.IsMuninnConnected() {
+			state = "connected"
+		}
+		if state != inst.lastReadConnection {
+			inst.lastReadConnection = state
+			data, _ := json.Marshal(map[string]string{"state": state})
+			return Event{Type: "muninn_connection", Data: data}, true
+		}
+		return Event{}, false
+	}
+}
+
 //export messenger_get_event
 func messenger_get_event(handle C.long, timeoutMs C.int) *C.char {
 	inst := getInstance(int64(handle))
 	if inst == nil {
 		return C.CString("")
 	}
+	encode := func(evt Event) *C.char { data, _ := json.Marshal(evt); return C.CString(string(data)) }
+	if evt, ok := inst.readEvent(); ok {
+		return encode(evt)
+	}
 	if timeoutMs <= 0 {
-		select {
-		case evt := <-inst.events:
-			data, _ := json.Marshal(evt)
-			return C.CString(string(data))
-		default:
-			return C.CString("")
-		}
+		return C.CString("")
 	}
 	timer := time.NewTimer(time.Duration(timeoutMs) * time.Millisecond)
 	defer timer.Stop()
 	select {
 	case evt := <-inst.events:
-		data, _ := json.Marshal(evt)
-		return C.CString(string(data))
+		if evt.Type == "muninn_connection" {
+			var data struct {
+				State string `json:"state"`
+			}
+			json.Unmarshal(evt.Data, &data)
+			inst.eventMu.Lock()
+			inst.lastReadConnection = data.State
+			inst.eventMu.Unlock()
+		}
+		return encode(evt)
 	case <-timer.C:
+		return C.CString("")
+	case <-inst.done:
 		return C.CString("")
 	}
 }
@@ -792,6 +850,57 @@ func messenger_delete_personal_downloads(handle C.long, selection *C.char) *C.ch
 		return errorJSON("invalid file selection")
 	}
 	if err := inst.m.DeletePersonalDownloads(ids); err != nil {
+		return errorJSON(err.Error())
+	}
+	return okJSON()
+}
+
+//export messenger_set_event_callback
+func messenger_set_event_callback(handle C.long, callback unsafe.Pointer) {
+	inst := getInstance(int64(handle))
+	if inst == nil {
+		return
+	}
+	inst.eventMu.Lock()
+	defer inst.eventMu.Unlock()
+	inst.eventCallback = callback
+	if callback != nil {
+		C.huginn_notify_event(callback)
+	}
+}
+
+//export messenger_wake_connections
+func messenger_wake_connections(handle C.long) {
+	if inst := getInstance(int64(handle)); inst != nil {
+		inst.m.WakeConnections()
+	}
+}
+
+//export messenger_pending_notifications
+func messenger_pending_notifications(handle C.long) *C.char {
+	inst := getInstance(int64(handle))
+	if inst == nil {
+		return errorJSON("invalid handle")
+	}
+	rows, err := inst.m.PendingNotifications()
+	if err != nil {
+		return errorJSON(err.Error())
+	}
+	items := make([]json.RawMessage, 0, len(rows))
+	for _, row := range rows {
+		items = append(items, json.RawMessage(row))
+	}
+	data, _ := json.Marshal(items)
+	return C.CString(string(data))
+}
+
+//export messenger_ack_notification
+func messenger_ack_notification(handle C.long, id *C.char) *C.char {
+	inst := getInstance(int64(handle))
+	if inst == nil {
+		return errorJSON("invalid handle")
+	}
+	if err := inst.m.AckNotification(C.GoString(id)); err != nil {
 		return errorJSON(err.Error())
 	}
 	return okJSON()
