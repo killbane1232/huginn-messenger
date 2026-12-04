@@ -2,6 +2,7 @@ package rnsnet
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -12,6 +13,13 @@ import (
 
 // The old handler contract is retained in-process; no HTTP socket, DNS request,
 // WebSocket or signaling connection is made by this transport.
+type authenticatedPeerKey struct{}
+
+func AuthenticatedPeer(r *http.Request) string {
+	peer, _ := r.Context().Value(authenticatedPeerKey{}).(string)
+	return peer
+}
+
 type HTTPTransport struct{ Network *Network }
 type apiRequest struct {
 	Method string
@@ -77,6 +85,7 @@ func (n *Network) ServeHTTP(handler http.Handler, authorize func(string, *http.R
 		}
 		req.Header.Set("Content-Type", "application/json")
 		req.RemoteAddr = peer
+		req = req.WithContext(context.WithValue(req.Context(), authenticatedPeerKey{}, peer))
 		if strings.Contains(req.URL.Path, "/signals") || req.URL.Path == "/api/v1/ws" || strings.HasPrefix(req.URL.Path, "/api/v1/mesh/") {
 			return nil, fmt.Errorf("signaling and HTTP mesh are disabled over RNS")
 		}

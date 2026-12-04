@@ -152,16 +152,16 @@ func (m *Messenger) checkPendingMessages() {
 	}
 }
 
-func (m *Messenger) checkRecipientMessages(recipientID string) {
+func (m *Messenger) checkRecipientMessages(recipientID string) bool {
 	lastCheck := m.store.GetLastChunkCheck(recipientID)
 	chunks, err := m.muninnClient.GetChunksByRecipient(m.ctx, recipientID, lastCheck-1)
 	if err != nil {
 		log.Printf("check %s: GetChunksByRecipient err: %v", recipientID, err)
-		return
+		return false
 	}
 	if len(chunks) == 0 {
 		m.retryFailedChunks(recipientID)
-		return
+		return true
 	}
 	log.Printf("check %s: got %d chunk records", recipientID, len(chunks))
 	newLastCheck := lastCheck
@@ -200,6 +200,7 @@ func (m *Messenger) checkRecipientMessages(recipientID string) {
 		m.store.SetLastChunkCheck(recipientID, newLastCheck)
 	}
 	m.retryFailedChunks(recipientID)
+	return safeToAdvance
 }
 
 func (m *Messenger) tryProcessMsg(msgID string) bool {

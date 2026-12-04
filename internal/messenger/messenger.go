@@ -128,11 +128,16 @@ func WithPoll() MessengerOption {
 }
 
 type Messenger struct {
-	rnsNetwork   *rnsnet.Network
-	rnsConnected atomic.Bool
-	ID           string
-	Key          string
-	Username     string
+	rnsNetwork        *rnsnet.Network
+	rnsConnected      atomic.Bool
+	rnsInboxServer    atomic.Value
+	rnsScanJobs       chan rnsInboxScan
+	rnsScanResults    chan rnsInboxScan
+	rnsWake           chan struct{}
+	connectionChanges chan struct{}
+	ID                string
+	Key               string
+	Username          string
 
 	signPublic  ed25519.PublicKey
 	signPrivate ed25519.PrivateKey
@@ -374,9 +379,13 @@ func New(username string, muninnClient *muninn.Client, dbPath string, opts ...Me
 	key := oldUsername + ":" + crypto.EncodeKey(signPub)
 	log.Printf("messenger: final key=%q", key)
 	m := &Messenger{
-		ID:       peerID,
-		Key:      key,
-		Username: oldUsername,
+		ID:                peerID,
+		rnsWake:           make(chan struct{}, 1),
+		rnsScanJobs:       make(chan rnsInboxScan, 1),
+		rnsScanResults:    make(chan rnsInboxScan, 1),
+		connectionChanges: make(chan struct{}, 1),
+		Key:               key,
+		Username:          oldUsername,
 
 		peersMap:    make(map[string]muninn.Peer),
 		signPublic:  signPub,
@@ -451,11 +460,21 @@ func New(username string, muninnClient *muninn.Client, dbPath string, opts ...Me
 	if rnsNetwork == nil {
 		m.startBackground(m.rtcReconnectLoop)
 	} else {
-		m.startBackground(m.rnsMonitor)
+		rnsNetwork.OnNotification(func(address string, data []byte) {
+			if m.rnsInboxServer.Load() == "rns://"+address && string(data) == "muninn/inbox/v1" {
+				m.wakeRNS()
+			}
+		})
+		m.startBackground(m.rnsInboxScanLoop)
+		m.startBackground(m.rnsInboxLoop)
 	}
-	m.startBackground(m.heartbeatLoop)
+	if rnsNetwork == nil {
+		m.startBackground(m.heartbeatLoop)
+	}
 	m.startBackground(m.groupRefreshLoop)
-	m.startBackground(m.peerRefreshLoop)
+	if rnsNetwork == nil {
+		m.startBackground(m.peerRefreshLoop)
+	}
 	if rnsNetwork == nil {
 		m.startBackground(m.signalPollLoop)
 	}

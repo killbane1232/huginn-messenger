@@ -110,6 +110,14 @@ func TestRNSProcess(t *testing.T) {
 		t.Fatal(err)
 	}
 	if role == "server" {
+		if err := n.Handle("/notify", func(peer string, data []byte) ([]byte, error) {
+			if !n.Notify(peer, []byte("muninn/inbox/v1")) {
+				return nil, fmt.Errorf("no existing link")
+			}
+			return []byte("ok"), nil
+		}); err != nil {
+			t.Fatal(err)
+		}
 		if err := n.Handle("/reverse", func(peer string, data []byte) ([]byte, error) {
 			return n.Call(context.Background(), peer, "/echo", data)
 		}); err != nil {
@@ -136,6 +144,23 @@ func TestRNSProcess(t *testing.T) {
 		if !bytes.Equal(got, payload) {
 			t.Fatalf("%s payload mismatch", path)
 		}
+	}
+	notifications := make(chan string, 1)
+	n.OnNotification(func(address string, data []byte) {
+		if address == target {
+			notifications <- string(data)
+		}
+	})
+	if _, err := n.Call(context.Background(), target, "/notify", nil); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case hint := <-notifications:
+		if hint != "muninn/inbox/v1" {
+			t.Fatalf("wrong hint: %s", hint)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("missing push on existing link")
 	}
 	old := n.Address()
 	n.Close()

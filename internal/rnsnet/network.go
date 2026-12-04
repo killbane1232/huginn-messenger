@@ -19,6 +19,7 @@ import (
 	"git.quad4.io/reticulum/Reticulum-Go/pkg/identity"
 	"git.quad4.io/reticulum/Reticulum-Go/pkg/link"
 	"git.quad4.io/reticulum/Reticulum-Go/pkg/node"
+	"git.quad4.io/reticulum/Reticulum-Go/pkg/packet"
 	"git.quad4.io/reticulum/Reticulum-Go/pkg/reticulumconfig"
 )
 
@@ -48,6 +49,7 @@ type Network struct {
 	sessions     map[string]*session
 	incoming     map[string][]*link.Link
 	dialing      map[string]chan struct{}
+	notification func(string, []byte)
 	connected    func(string)
 	disconnected func(string)
 	once         sync.Once
@@ -194,6 +196,30 @@ func New(configPath, keyPath, service string) (*Network, error) {
 	return net, nil
 }
 
+func (n *Network) Context() context.Context { return n.ctx }
+
+func (n *Network) OnNotification(fn func(string, []byte)) {
+	n.mu.Lock()
+	n.notification = fn
+	n.mu.Unlock()
+}
+
+// Notify is a hint, not durable delivery. Callers must also reconcile state.
+func (n *Network) Notify(peer string, data []byte) bool {
+	if len(data) > 128 {
+		return false
+	}
+	n.mu.Lock()
+	links := append([]*link.Link(nil), n.incoming[peer]...)
+	n.mu.Unlock()
+	for _, l := range links {
+		if l.IsActive() && l.SendPacket(data) == nil {
+			return true
+		}
+	}
+	return false
+}
+
 func (n *Network) Done() <-chan struct{} { return n.ctx.Done() }
 
 func (n *Network) Address() string { return hex.EncodeToString(n.destination.GetHash()) }
@@ -203,11 +229,21 @@ func (n *Network) OnPeers(connected, disconnected func(string)) {
 	n.mu.Unlock()
 }
 func (n *Network) remember(address string, l *link.Link) *session {
+	l.SetPacketCallback(func(data []byte, _ *packet.Packet) {
+		// The outgoing destination is authenticated by the Link handshake.
+		n.mu.Lock()
+		fn := n.notification
+		n.mu.Unlock()
+		if fn != nil && len(data) <= 128 {
+			fn(address, data)
+		}
+	})
 	n.mu.Lock()
 	if old := n.sessions[address]; old != nil && old.link == l {
 		n.mu.Unlock()
 		return old
 	}
+
 	s := &session{link: l, gate: make(chan struct{}, 1)}
 	n.sessions[address] = s
 	connected := n.connected
