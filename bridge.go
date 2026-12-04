@@ -750,3 +750,49 @@ func messenger_free_string(s *C.char) {
 func okJSON() *C.char {
 	return C.CString(`{"status":"ok"}`)
 }
+
+//export messenger_get_personal_file_storage
+func messenger_get_personal_file_storage(handle C.long) *C.char {
+	inst := getInstance(int64(handle))
+	if inst == nil {
+		return errorJSON("invalid handle")
+	}
+	items, err := inst.m.GetPersonalFileStorage()
+	if err != nil {
+		return errorJSON(err.Error())
+	}
+	data, _ := json.Marshal(items)
+	return C.CString(string(data))
+}
+
+//export messenger_clear_personal_file_chunks
+func messenger_clear_personal_file_chunks(handle C.long, selection *C.char) *C.char {
+	inst := getInstance(int64(handle))
+	if inst == nil {
+		return errorJSON("invalid handle")
+	}
+	var ids []string
+	if err := json.Unmarshal([]byte(C.GoString(selection)), &ids); err != nil {
+		return errorJSON("invalid file selection")
+	}
+	if err := inst.m.ClearPersonalFileChunks(ids); err != nil {
+		return errorJSON(err.Error())
+	}
+	return okJSON()
+}
+
+//export messenger_delete_personal_downloads
+func messenger_delete_personal_downloads(handle C.long, selection *C.char) *C.char {
+	inst := getInstance(int64(handle))
+	if inst == nil {
+		return errorJSON("invalid handle")
+	}
+	var ids []string
+	if err := json.Unmarshal([]byte(C.GoString(selection)), &ids); err != nil {
+		return errorJSON("invalid file selection")
+	}
+	if err := inst.m.DeletePersonalDownloads(ids); err != nil {
+		return errorJSON(err.Error())
+	}
+	return okJSON()
+}
