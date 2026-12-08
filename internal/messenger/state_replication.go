@@ -37,6 +37,21 @@ type stateSyncOutgoingTransfer struct {
 	checkpoint int64
 }
 
+// Reconcile while devices stay connected as well as after reconnecting. Notes
+// saved after the initial handshake must not wait for a new login to replicate.
+func (m *Messenger) stateSyncLoop() {
+	ticker := time.NewTicker(15 * time.Second)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ticker.C:
+			m.scheduleReplicaConnections()
+		case <-m.ctx.Done():
+			return
+		}
+	}
+}
+
 func (m *Messenger) refreshReplicaConnections() {
 	if m.Username == "" || len(m.signPublic) == 0 {
 		return
@@ -374,6 +389,16 @@ func (m *Messenger) finishStateSyncImport(peerID string, transfer *stateSyncInco
 	}
 	if len(inserted) > 0 {
 		m.queueFileDownloads(inserted, peerID, m.Username)
+		// Refresh open Saved Messages chats and previews after replication.
+		// These are our own notes, so they never enter the notification inbox.
+		for _, record := range inserted {
+			if record.ChatID == SavedMessagesChatID {
+				var message ChatMessage
+				if json.Unmarshal(record.Data, &message) == nil {
+					m.publishOutgoing(message)
+				}
+			}
+		}
 	}
 
 	m.clearIncomingStateSync(peerID, transfer)

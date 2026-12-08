@@ -156,7 +156,8 @@ func (s *SQLiteStore) ListActiveFileDownloads(now time.Time) ([]FileDownloadProg
 			 AND c.chunk_index >= 0 AND c.chunk_index < d.total_chunks) AS received
 		FROM file_downloads d
 		WHERE d.completed_at IS NULL AND d.stopped_at IS NULL AND d.cancelled_at IS NULL
-			AND d.expires_at > ? AND d.total_chunks > 0
+			AND (d.expires_at > ? OR EXISTS (SELECT 1 FROM saved_message_files s WHERE s.file_id = d.file_id))
+			AND d.total_chunks > 0
 		ORDER BY d.first_seen_at, d.file_id`, now.Unix())
 	if err != nil {
 		return nil, err

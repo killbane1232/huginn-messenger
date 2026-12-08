@@ -68,7 +68,7 @@ func (m *Messenger) SendMessage(to, text string, filePaths []string, ttlSeconds 
 	}
 	// Queue saturation or shutdown cannot discard an accepted message: the
 	// periodic worker (including after restart) reads the same SQLite outbox.
-	if outgoing.message.SendError == "" {
+	if outgoing.message.SendError == "" && outgoing.message.ChatID != SavedMessagesChatID {
 		m.async.trySubmit(func() { m.deliverOutgoing(outgoing) })
 	}
 	return nil
@@ -79,7 +79,7 @@ func (m *Messenger) SendMessageSync(to, text string, filePaths []string, ttlSeco
 	if err != nil {
 		return err
 	}
-	if outgoing.message.SendError == "" {
+	if outgoing.message.SendError == "" && outgoing.message.ChatID != SavedMessagesChatID {
 		m.deliverOutgoing(outgoing)
 	}
 	return nil
@@ -405,6 +405,12 @@ func withoutLocalFilePaths(files []FileMeta) []FileMeta {
 }
 
 func (m *Messenger) MarkMessageRead(msgID string) error {
+	if data, err := m.store.GetMessage(msgID); err == nil {
+		var msg ChatMessage
+		if json.Unmarshal(data, &msg) == nil && msg.ChatID == SavedMessagesChatID {
+			return nil
+		}
+	}
 	payload := fmt.Sprintf("muninn/read/v1\n%s", msgID)
 	sig := crypto.Sign(m.signPrivate, []byte(payload))
 	req := muninn.ReadChunkRequest{
