@@ -33,6 +33,9 @@ func (m *Messenger) prepareOutgoingMessage(message ChatMessage, filePaths []stri
 	if err := m.ctx.Err(); err != nil {
 		return nil, err
 	}
+	if message.ChatID == SavedMessagesChatID {
+		return m.prepareSavedMessage(message, filePaths)
+	}
 	if ttl <= 0 {
 		ttl = config.ChunkTTLSeconds("1w")
 	}
@@ -157,6 +160,9 @@ func (m *Messenger) pendingEnvelopes(envelopes []chunk.Envelope, recipient strin
 }
 
 func (m *Messenger) deliverOutgoing(outgoing *outgoingMessage) {
+	if outgoing.message.ChatID == SavedMessagesChatID {
+		return
+	}
 	peer, msg := outgoing.peer, outgoing.message
 	if peer.ID == "" && !peer.IsFake && len(msg.Files) == 0 {
 		if resolved := m.refreshPeerByKey(m.ctx, peer.Key()); resolved != nil {

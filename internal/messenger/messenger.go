@@ -479,6 +479,7 @@ func New(username string, muninnClient *muninn.Client, dbPath string, opts ...Me
 		m.startBackground(m.signalPollLoop)
 	}
 	m.startBackground(m.processRTCMessages)
+	m.startBackground(m.stateSyncLoop)
 	m.startBackground(m.pendingChunkLoop)
 	m.startBackground(m.fileDownloadLoop)
 	m.startBackground(m.chunkCleanupLoop)
@@ -611,7 +612,11 @@ func (m *Messenger) processReceivedFileFromPeer(f FileMeta, senderID, preferredP
 	}
 
 	if len(chunkMap) < f.TotalChunks {
-		if state.StoppedAt != nil || !time.Now().Before(state.ExpiresAt) {
+		saved, err := m.store.IsSavedFile(f.FileID)
+		if err != nil {
+			return
+		}
+		if state.StoppedAt != nil || (!saved && !time.Now().Before(state.ExpiresAt)) {
 			if state.StoppedAt == nil {
 				if err := m.store.MarkFileDownloadStopped(f.FileID, time.Now()); err != nil {
 					log.Printf("stop expired file download %s: %v", f.FileID, err)

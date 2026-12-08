@@ -15,6 +15,13 @@ import (
 )
 
 func (m *Messenger) handleChunkStore(peerID string, req webrtc.ChunkStoreRequest) error {
+	saved, err := m.store.IsSavedFile(req.FileID)
+	if err != nil {
+		return err
+	}
+	if saved && !m.isAuthorizedReplicaPeer(peerID) {
+		return fmt.Errorf("private attachment requires an account replica")
+	}
 	if req.Hash != "" && chunk.RegisteredHash(req.Data) != req.Hash {
 		return fmt.Errorf("chunk hash mismatch")
 	}
@@ -27,7 +34,7 @@ func (m *Messenger) handleChunkStore(peerID string, req webrtc.ChunkStoreRequest
 	}
 	// A quality-report outage must neither discard data nor prevent the ACK
 	// for data that is already safely stored.
-	if req.RecipientID != "" && req.RecipientID != m.Key && req.Hash != "" && req.SenderID != "" {
+	if !saved && req.RecipientID != "" && req.RecipientID != m.Key && req.Hash != "" && req.SenderID != "" {
 		report := func() {
 			payload := fmt.Sprintf("muninn/reported/v1\n%s\n%d\n%s\n%s", req.FileID, req.ChunkIndex, req.Hash, peerID)
 			request := muninn.ChunkReportRequest{ReporterID: m.ID, FileID: req.FileID, ChunkIndex: req.ChunkIndex, Hash: req.Hash, Signature: crypto.EncodeKey(crypto.Sign(m.signPrivate, []byte(payload)))}
@@ -51,6 +58,10 @@ func (m *Messenger) handleChunkStore(peerID string, req webrtc.ChunkStoreRequest
 }
 
 func (m *Messenger) handleChunkGet(peerID string, req webrtc.ChunkGetRequest) ([]byte, bool) {
+	saved, err := m.store.IsSavedFile(req.FileID)
+	if err != nil || (saved && !m.isAuthorizedReplicaPeer(peerID)) {
+		return nil, false
+	}
 	data, err := m.store.GetChunk(req.FileID, req.ChunkIndex)
 	if err != nil || data == nil {
 		log.Printf("chunk get err: %v %s %d", err, req.FileID, req.ChunkIndex)
@@ -174,6 +185,14 @@ func (m *Messenger) requestMissingChunkWithContext(ctx context.Context, fileID s
 
 func (m *Messenger) requestMissingChunkFromPeer(ctx context.Context, fileID string, chunkIndex int, senderID, preferredPeerID string) {
 	if ctx.Err() != nil {
+		return
+	}
+	saved, err := m.store.IsSavedFile(fileID)
+	if err != nil {
+		return
+	}
+	if saved {
+		m.requestSavedFileChunk(ctx, fileID, chunkIndex, preferredPeerID)
 		return
 	}
 	if preferredPeerID != "" && m.IsPeerConnected(preferredPeerID) {

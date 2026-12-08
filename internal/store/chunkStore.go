@@ -10,9 +10,10 @@ func (s *SQLiteStore) StoreChunk(fileID string, chunkIndex int, data []byte, ttl
 	defer s.mu.Unlock()
 	_, err := s.db.Exec(
 		`INSERT OR REPLACE INTO chunks (file_id, chunk_index, data, created_at, ttl_seconds)
-        SELECT ?, ?, ?, ?, ? WHERE NOT EXISTS (
+        SELECT ?, ?, ?, ?, CASE WHEN EXISTS (
+            SELECT 1 FROM saved_message_files WHERE file_id = ?) THEN 0 ELSE ? END WHERE NOT EXISTS (
             SELECT 1 FROM file_downloads WHERE file_id = ? AND cancelled_at IS NOT NULL)`,
-		fileID, chunkIndex, data, time.Now(), ttlSeconds, fileID)
+		fileID, chunkIndex, data, time.Now(), fileID, ttlSeconds, fileID)
 	return err
 }
 
