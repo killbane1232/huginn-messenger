@@ -25,6 +25,19 @@ type ReplyParameters struct {
 	MessageID string `json:"message_id"`
 }
 
+func (reply *ReplyParameters) Validate() error {
+	if reply != nil && (strings.TrimSpace(reply.MessageID) == "" || !utf8.ValidString(reply.MessageID)) {
+		return fmt.Errorf("reply_parameters.message_id is required")
+	}
+	return nil
+}
+
+// MessageOptions applies equally to text, attachments and sticker messages.
+type MessageOptions struct {
+	ReplyMarkup     *InlineKeyboardMarkup `json:"reply_markup,omitempty"`
+	ReplyParameters *ReplyParameters      `json:"reply_parameters,omitempty"`
+}
+
 // CallbackQuery uses Telegram's data field. ButtonText is a Huginn extension;
 // the sender and chat are carried by the enclosing ChatMessage.
 type CallbackQuery struct {
@@ -72,10 +85,17 @@ func (m *Messenger) SendMessageWithMarkup(to, text string, files []string, ttl i
 }
 
 func (m *Messenger) SendMessageResult(to, text string, files []string, ttl int, markup *InlineKeyboardMarkup) (*ChatMessage, error) {
-	if err := markup.Validate(); err != nil {
+	return m.SendMessageWithOptions(to, text, files, ttl, MessageOptions{ReplyMarkup: markup})
+}
+
+func (m *Messenger) SendMessageWithOptions(to, text string, files []string, ttl int, options MessageOptions) (*ChatMessage, error) {
+	if err := options.ReplyMarkup.Validate(); err != nil {
 		return nil, err
 	}
-	msg := ChatMessage{MsgID: uuid.NewString(), From: m.Username, ChatID: to, Text: text, Timestamp: time.Now().UTC(), ReplyMarkup: markup}
+	if err := options.ReplyParameters.Validate(); err != nil {
+		return nil, err
+	}
+	msg := ChatMessage{MsgID: uuid.NewString(), From: m.Username, ChatID: to, Text: text, Timestamp: time.Now().UTC(), ReplyMarkup: options.ReplyMarkup, ReplyParameters: options.ReplyParameters}
 	return m.queueMessage(msg, files, ttl)
 }
 

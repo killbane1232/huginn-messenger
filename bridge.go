@@ -480,11 +480,11 @@ func messenger_send_message_json(handle C.long, request *C.char) *C.char {
 		return errorJSON("invalid handle")
 	}
 	var req struct {
-		ChatID      string                          `json:"chat_id"`
-		Text        string                          `json:"text"`
-		Files       []string                        `json:"files"`
-		TTL         int                             `json:"ttl_seconds"`
-		ReplyMarkup *messenger.InlineKeyboardMarkup `json:"reply_markup"`
+		ChatID string   `json:"chat_id"`
+		Text   string   `json:"text"`
+		Files  []string `json:"files"`
+		TTL    int      `json:"ttl_seconds"`
+		messenger.MessageOptions
 	}
 	if err := json.Unmarshal([]byte(C.GoString(request)), &req); err != nil {
 		return errorJSON("invalid message JSON")
@@ -495,7 +495,7 @@ func messenger_send_message_json(handle C.long, request *C.char) *C.char {
 	if req.TTL == 0 {
 		req.TTL = config.ChunkTTLSeconds(inst.cfg.ChunkTTL)
 	}
-	msg, err := inst.m.SendMessageResult(req.ChatID, req.Text, req.Files, req.TTL, req.ReplyMarkup)
+	msg, err := inst.m.SendMessageWithOptions(req.ChatID, req.Text, req.Files, req.TTL, req.MessageOptions)
 	if err != nil {
 		return errorJSON(err.Error())
 	}
