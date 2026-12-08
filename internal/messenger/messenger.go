@@ -30,6 +30,17 @@ import (
 )
 
 type ChatMessage struct {
+	AuthorKey  string     `json:"author_key,omitempty"`
+	Revision   int64      `json:"revision,omitempty"`
+	RevisionID string     `json:"revision_id,omitempty"`
+	EditedAt   *time.Time `json:"edited_at,omitempty"`
+	IsEdit     bool       `json:"-"`
+
+	ReplyMarkup     *InlineKeyboardMarkup `json:"reply_markup,omitempty"`
+	ReplyParameters *ReplyParameters      `json:"reply_parameters,omitempty"`
+	CallbackQuery   *CallbackQuery        `json:"callback_query,omitempty"`
+	Hidden          bool                  `json:"hidden,omitempty"` // Local visibility, never sent on the wire.
+
 	From       string     `json:"from"`
 	ChatID     string     `json:"chat_id,omitempty"`
 	Text       string     `json:"text"`
@@ -64,6 +75,14 @@ type FileReadyEvent struct {
 }
 
 type MessagePayload struct {
+	Revision        int64                 `json:"revision,omitempty"`
+	RevisionID      string                `json:"revision_id,omitempty"`
+	EditedAt        *time.Time            `json:"edited_at,omitempty"`
+	Edit            *store.MessageEdit    `json:"edit,omitempty"`
+	ReplyMarkup     *InlineKeyboardMarkup `json:"reply_markup,omitempty"`
+	ReplyParameters *ReplyParameters      `json:"reply_parameters,omitempty"`
+	CallbackQuery   *CallbackQuery        `json:"callback_query,omitempty"`
+
 	Text      string     `json:"text"`
 	Timestamp time.Time  `json:"timestamp"`
 	Files     []FileMeta `json:"files,omitempty"`
@@ -128,6 +147,7 @@ func WithPoll() MessengerOption {
 }
 
 type Messenger struct {
+	messageEditMu     sync.Mutex
 	rnsNetwork        *rnsnet.Network
 	rnsConnected      atomic.Bool
 	rnsInboxServer    atomic.Value

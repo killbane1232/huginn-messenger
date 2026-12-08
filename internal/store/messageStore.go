@@ -46,6 +46,7 @@ const messageHistorySelect = `
 			SELECT message_uid, data, created_at
 			FROM messages
 			WHERE chat_id = ?
+			AND CASE WHEN json_valid(data) THEN COALESCE(json_extract(data, '$.hidden'), 0) = 0 ELSE 1 END
 		)`
 
 func messageHistoryArgs(peerID string) []any {
@@ -76,9 +77,16 @@ func (s *SQLiteStore) SaveMessage(msg_uid string, login string, senderLogin stri
 	if err != nil {
 		return err
 	}
+	if _, _, err := applyPendingMessageEdits(tx, msg_uid, ""); err != nil {
+		return err
+	}
 	// Only newly received messages enter the alert inbox. History imports and
 	// outgoing messages use their own transactions and do not replay alerts.
-	if _, err := tx.Exec(`INSERT OR IGNORE INTO notification_inbox(message_uid) VALUES (?)`, msg_uid); err != nil {
+	if _, err := tx.Exec(`INSERT OR IGNORE INTO notification_inbox(message_uid)
+		SELECT message_uid FROM messages WHERE message_uid = ?
+		AND CASE WHEN json_valid(data) THEN
+		  COALESCE(json_extract(data, '$.hidden'), 0) = 0 AND json_extract(data, '$.callback_query') IS NULL
+		ELSE 1 END`, msg_uid); err != nil {
 		return err
 	}
 	return tx.Commit()
@@ -135,6 +143,16 @@ func (s *SQLiteStore) FindMessageById(msgID string) (bool, error) {
 	err := s.db.QueryRow(`SELECT EXISTS (
 		SELECT message_uid FROM messages WHERE message_uid = ?
 		UNION ALL SELECT message_uid FROM deleted_messages WHERE message_uid = ?
-	)`, msgID, msgID).Scan(&found)
+ UNION ALL SELECT transport_id FROM message_transport_receipts WHERE transport_id = ?
+	)`, msgID, msgID, msgID).Scan(&found)
 	return found, err
+}
+
+// GetMessageSender returns the authenticated sender key of a received message.
+func (s *SQLiteStore) GetMessageSender(msgID string) (string, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var sender string
+	err := s.db.QueryRow(`SELECT login FROM messages WHERE message_uid = ?`, msgID).Scan(&sender)
+	return sender, err
 }

@@ -272,7 +272,11 @@ func (inst *instance) eventLoop() {
 
 		case msg := <-msgCh:
 			data, _ := json.Marshal(msg)
-			inst.pushEvent("message", data)
+			if msg.IsEdit {
+				inst.pushEvent("message_edited", data)
+			} else {
+				inst.pushEvent("message", data)
+			}
 
 		case fileReady := <-fileReadyCh:
 			data, _ := json.Marshal(fileReady)
@@ -462,7 +466,87 @@ func messenger_send_message(handle C.long, to, text *C.char, ttl C.int) *C.char 
 	if ttlSeconds <= 0 {
 		ttlSeconds = config.ChunkTTLSeconds(inst.cfg.ChunkTTL)
 	}
-	if err := inst.m.SendMessage(C.GoString(to), C.GoString(text), nil, ttlSeconds); err != nil {
+	msg, err := inst.m.SendMessageResult(C.GoString(to), C.GoString(text), nil, ttlSeconds, nil)
+	if err != nil {
+		return errorJSON(err.Error())
+	}
+	return messageResultJSON(msg)
+}
+
+//export messenger_send_message_json
+func messenger_send_message_json(handle C.long, request *C.char) *C.char {
+	inst := getInstance(int64(handle))
+	if inst == nil {
+		return errorJSON("invalid handle")
+	}
+	var req struct {
+		ChatID      string                          `json:"chat_id"`
+		Text        string                          `json:"text"`
+		Files       []string                        `json:"files"`
+		TTL         int                             `json:"ttl_seconds"`
+		ReplyMarkup *messenger.InlineKeyboardMarkup `json:"reply_markup"`
+	}
+	if err := json.Unmarshal([]byte(C.GoString(request)), &req); err != nil {
+		return errorJSON("invalid message JSON")
+	}
+	if req.ChatID == "" || (req.Text == "" && len(req.Files) == 0) || req.TTL < 0 {
+		return errorJSON("invalid message")
+	}
+	if req.TTL == 0 {
+		req.TTL = config.ChunkTTLSeconds(inst.cfg.ChunkTTL)
+	}
+	msg, err := inst.m.SendMessageResult(req.ChatID, req.Text, req.Files, req.TTL, req.ReplyMarkup)
+	if err != nil {
+		return errorJSON(err.Error())
+	}
+	return messageResultJSON(msg)
+}
+
+func messageResultJSON(msg *messenger.ChatMessage) *C.char {
+	data, _ := json.Marshal(map[string]any{"status": "ok", "message_id": msg.MsgID, "message": msg})
+	return C.CString(string(data))
+}
+
+//export messenger_edit_message
+func messenger_edit_message(handle C.long, request *C.char) *C.char {
+	inst := getInstance(int64(handle))
+	if inst == nil {
+		return errorJSON("invalid handle")
+	}
+	var req messenger.EditMessageRequest
+	if err := json.Unmarshal([]byte(C.GoString(request)), &req); err != nil {
+		return errorJSON("invalid edit JSON")
+	}
+	msg, err := inst.m.EditMessage(req)
+	if err != nil {
+		return errorJSON(err.Error())
+	}
+	return messageResultJSON(msg)
+}
+
+//export messenger_send_callback_json
+func messenger_send_callback_json(handle C.long, request *C.char) *C.char {
+	inst := getInstance(int64(handle))
+	if inst == nil {
+		return errorJSON("invalid handle")
+	}
+	var req messenger.CallbackRequest
+	if err := json.Unmarshal([]byte(C.GoString(request)), &req); err != nil {
+		return errorJSON("invalid callback JSON")
+	}
+	if err := inst.m.SendCallbackRequest(req, config.ChunkTTLSeconds(inst.cfg.ChunkTTL)); err != nil {
+		return errorJSON(err.Error())
+	}
+	return okJSON()
+}
+
+//export messenger_send_callback
+func messenger_send_callback(handle C.long, messageID *C.char, row, column C.int) *C.char {
+	inst := getInstance(int64(handle))
+	if inst == nil {
+		return errorJSON("invalid handle")
+	}
+	if err := inst.m.SendCallback(C.GoString(messageID), int(row), int(column), config.ChunkTTLSeconds(inst.cfg.ChunkTTL)); err != nil {
 		return errorJSON(err.Error())
 	}
 	return okJSON()
@@ -481,10 +565,11 @@ func messenger_send_file(handle C.long, to, text, filePath *C.char, ttl C.int) *
 	if ttlSeconds <= 0 {
 		ttlSeconds = config.ChunkTTLSeconds(inst.cfg.ChunkTTL)
 	}
-	if err := inst.m.SendMessage(C.GoString(to), C.GoString(text), []string{C.GoString(filePath)}, ttlSeconds); err != nil {
+	msg, err := inst.m.SendMessageResult(C.GoString(to), C.GoString(text), []string{C.GoString(filePath)}, ttlSeconds, nil)
+	if err != nil {
 		return errorJSON(err.Error())
 	}
-	return okJSON()
+	return messageResultJSON(msg)
 }
 
 //export messenger_retry_message

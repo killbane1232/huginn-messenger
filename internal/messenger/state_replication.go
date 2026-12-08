@@ -389,12 +389,13 @@ func (m *Messenger) finishStateSyncImport(peerID string, transfer *stateSyncInco
 	}
 	if len(inserted) > 0 {
 		m.queueFileDownloads(inserted, peerID, m.Username)
-		// Refresh open Saved Messages chats and previews after replication.
-		// These are our own notes, so they never enter the notification inbox.
+		// Refresh edited rows and Saved Messages without replaying old incoming
+		// messages as unread arrivals. Imports never enter the notification inbox.
 		for _, record := range inserted {
-			if record.ChatID == SavedMessagesChatID {
+			if record.ChatID == SavedMessagesChatID || record.Updated {
 				var message ChatMessage
 				if json.Unmarshal(record.Data, &message) == nil {
+					message.IsEdit = record.Updated
 					m.publishOutgoing(message)
 				}
 			}
