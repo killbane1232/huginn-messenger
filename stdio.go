@@ -17,15 +17,15 @@ func serveStdio(m *messenger.Messenger, input io.Reader, output io.Writer) error
 	encoder := json.NewEncoder(output)
 	for scanner.Scan() {
 		var req struct {
-			ID          string                          `json:"id"`
-			Op          string                          `json:"op"`
-			To          string                          `json:"to"`
-			Text        string                          `json:"text"`
-			Files       []string                        `json:"files"`
-			TTL         int                             `json:"ttl"`
-			Edit        messenger.EditMessageRequest    `json:"edit"`
-			ReplyMarkup *messenger.InlineKeyboardMarkup `json:"reply_markup"`
-			Group       string                          `json:"group"`
+			ID    string                       `json:"id"`
+			Op    string                       `json:"op"`
+			To    string                       `json:"to"`
+			Text  string                       `json:"text"`
+			Files []string                     `json:"files"`
+			TTL   int                          `json:"ttl"`
+			Edit  messenger.EditMessageRequest `json:"edit"`
+			messenger.MessageOptions
+			Group string `json:"group"`
 		}
 		err := json.Unmarshal(scanner.Bytes(), &req)
 		var result any
@@ -37,7 +37,7 @@ func serveStdio(m *messenger.Messenger, input io.Reader, output io.Writer) error
 				result = m.SearchPeers(req.Text)
 			case "send":
 				var msg *messenger.ChatMessage
-				msg, err = m.SendMessageResult(req.To, req.Text, req.Files, req.TTL, req.ReplyMarkup)
+				msg, err = m.SendMessageWithOptions(req.To, req.Text, req.Files, req.TTL, req.MessageOptions)
 				if err == nil {
 					result = map[string]any{"status": "queued", "message_id": msg.MsgID, "message": msg}
 				}

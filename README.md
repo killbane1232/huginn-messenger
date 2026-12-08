@@ -199,3 +199,17 @@ CI требует, чтобы commit тега принадлежал `origin/ret
 
 Старые инструкции: [README.webrtc.md](README.webrtc.md). Стандартный workflow `.github/workflows/build.yml` работает на `main`;
 отдельный `.github/workflows/reticulum.yml` сохраняет RNS prerelease-канал.
+
+## Обычные ответы на сообщения
+
+`messenger_send_message_json` и `--stdio` (`op: send`) принимают
+`"reply_parameters": {"message_id": "ORIGINAL_ID"}` для текста, файлов и
+текстовых стикеров, с клавиатурой или без неё. В Go доступен
+`SendMessageWithOptions(..., MessageOptions{ReplyParameters: ...})`.
+Имена полей соответствуют [ReplyParameters Telegram](https://core.telegram.org/bots/api#replyparameters);
+в Huginn ID — строка. Пустой ID отклоняется. Ссылка не требует наличия
+оригинала в локальной истории: сообщения могут доставляться не по порядку.
+
+Поле сохраняется в истории, событиях, зашифрованном outbox, при retry и
+редактировании. Обычный reply виден отправителю; скрывается только callback.
+Текстовая цитата старых клиентов не содержит ID и не преобразуется в ссылку.
