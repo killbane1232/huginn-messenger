@@ -110,9 +110,8 @@ func (s *SQLiteStore) ExportMessagesForStateSync(since, checkpoint time.Time) (M
 	return delta, nil
 }
 
-// ImportStateSyncMessages inserts messages that are absent locally. Existing
-// rows are deliberately preserved because they may contain device-local file
-// paths that are stripped from replicated data.
+// ImportStateSyncMessages inserts missing messages and merges newer revisions
+// while preserving device-local attachment paths.
 func (s *SQLiteStore) ImportStateSyncMessages(messages []ReplicatedMessage) ([]ReplicatedMessage, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -126,27 +125,12 @@ func (s *SQLiteStore) ImportStateSyncMessages(messages []ReplicatedMessage) ([]R
 
 	inserted := make([]ReplicatedMessage, 0, len(messages))
 	for _, message := range messages {
-		result, err := tx.Exec(`
-			INSERT INTO messages (message_uid, login, sender_login, chat_id, data, created_at, state_updated_at)
-			VALUES (?, ?, ?, ?, ?, ?, ?)
-			ON CONFLICT(message_uid) DO NOTHING`,
-			message.MessageUID,
-			message.Login,
-			message.SenderLogin,
-			message.ChatID,
-			message.Data,
-			message.CreatedAt,
-			importedAt,
-		)
+		stored, changed, err := importReplicatedMessage(tx, message, importedAt)
 		if err != nil {
-			return nil, fmt.Errorf("import state sync message %s: %w", message.MessageUID, err)
+			return nil, fmt.Errorf("import state sync message: %w", err)
 		}
-		rowsAffected, err := result.RowsAffected()
-		if err != nil {
-			return nil, fmt.Errorf("inspect state sync message %s: %w", message.MessageUID, err)
-		}
-		if rowsAffected > 0 {
-			inserted = append(inserted, message)
+		if changed {
+			inserted = append(inserted, stored)
 		}
 	}
 

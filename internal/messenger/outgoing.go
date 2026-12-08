@@ -30,6 +30,7 @@ func (m *Messenger) prepareOutgoing(to, text string, filePaths []string, ttl int
 }
 
 func (m *Messenger) prepareOutgoingMessage(message ChatMessage, filePaths []string, ttl int, retry bool) (*outgoingMessage, error) {
+	message.AuthorKey = m.Key
 	if err := m.ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -84,7 +85,7 @@ func (m *Messenger) prepareOutgoingMessage(message ChatMessage, filePaths []stri
 	if peer.IsFake && peer.ID != "" {
 		msg.ChatID = peer.ID
 	}
-	payload, err := json.Marshal(MessagePayload{Text: msg.Text, Timestamp: sentAt, Files: withoutLocalFilePaths(msg.Files)})
+	payload, err := json.Marshal(MessagePayload{Revision: msg.Revision, RevisionID: msg.RevisionID, EditedAt: msg.EditedAt, Text: msg.Text, Timestamp: sentAt, Files: withoutLocalFilePaths(msg.Files), ReplyMarkup: msg.ReplyMarkup, ReplyParameters: msg.ReplyParameters, CallbackQuery: msg.CallbackQuery})
 	if err != nil {
 		return nil, fmt.Errorf("encode message: %w", err)
 	}
@@ -113,6 +114,9 @@ func (m *Messenger) prepareOutgoingMessage(message ChatMessage, filePaths []stri
 }
 
 func (m *Messenger) publishOutgoing(msg ChatMessage) {
+	if msg.Hidden {
+		return
+	}
 	m.msgSubsMu.Lock()
 	for _, subscriber := range m.msgSubs {
 		select {
@@ -164,6 +168,12 @@ func (m *Messenger) deliverOutgoing(outgoing *outgoingMessage) {
 		return
 	}
 	peer, msg := outgoing.peer, outgoing.message
+	// The legacy RTC text frame cannot carry structured metadata. Deliver these
+	// messages through the durable encrypted chunk path, including for online peers.
+	if msg.Revision > 0 || msg.ReplyMarkup != nil || msg.CallbackQuery != nil || msg.ReplyParameters != nil {
+		m.distributeChunks(outgoing.chunks)
+		return
+	}
 	if peer.ID == "" && !peer.IsFake && len(msg.Files) == 0 {
 		if resolved := m.refreshPeerByKey(m.ctx, peer.Key()); resolved != nil {
 			peer = *resolved

@@ -7,6 +7,7 @@ import (
 )
 
 type ReplicatedMessage struct {
+	Updated     bool   `json:"-"` // Local import result: an existing row received a newer edit.
 	MessageUID  string `json:"message_uid"`
 	Login       string `json:"login"`
 	SenderLogin string `json:"sender_login"`
@@ -162,25 +163,8 @@ func (s *SQLiteStore) ImportReplicationSnapshot(snapshot ReplicationSnapshot) er
 	importedAt := time.Now().UTC().UnixMicro()
 
 	for _, message := range snapshot.Messages {
-		if _, err := tx.Exec(`
-			INSERT INTO messages (message_uid, login, sender_login, chat_id, data, created_at, state_updated_at)
-			VALUES (?, ?, ?, ?, ?, ?, ?)
-			ON CONFLICT(message_uid) DO UPDATE SET
-				login = excluded.login,
-				sender_login = excluded.sender_login,
-				chat_id = excluded.chat_id,
-				data = excluded.data,
-				created_at = excluded.created_at,
-				state_updated_at = MAX(messages.state_updated_at, excluded.state_updated_at)`,
-			message.MessageUID,
-			message.Login,
-			message.SenderLogin,
-			message.ChatID,
-			message.Data,
-			message.CreatedAt,
-			importedAt,
-		); err != nil {
-			return fmt.Errorf("import message %s: %w", message.MessageUID, err)
+		if _, _, err := importReplicatedMessage(tx, message, importedAt); err != nil {
+			return fmt.Errorf("import message: %w", err)
 		}
 	}
 

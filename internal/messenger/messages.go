@@ -35,6 +35,7 @@ func (m *Messenger) processRTCMessages() {
 			}
 
 			cm := ChatMessage{
+				AuthorKey: fromKey,
 				From:      fromLogin,
 				ChatID:    fromKey,
 				Text:      displayText,
@@ -45,6 +46,9 @@ func (m *Messenger) processRTCMessages() {
 			if err := m.store.SaveMessage(msg.MsgID, fromKey, fromLogin, cm.ChatID, jsonData, cm.Timestamp); err != nil {
 				log.Printf("save message: %v", err)
 				continue
+			}
+			if latest, err := m.store.GetMessage(msg.MsgID); err == nil {
+				_ = json.Unmarshal(latest, &cm)
 			}
 			m.msgSubsMu.Lock()
 			for _, sub := range m.msgSubs {
@@ -62,16 +66,7 @@ func (m *Messenger) processRTCMessages() {
 
 // SendMessage acknowledges durable local acceptance, not remote delivery.
 func (m *Messenger) SendMessage(to, text string, filePaths []string, ttlSeconds int) error {
-	outgoing, err := m.prepareOutgoing(to, text, filePaths, ttlSeconds)
-	if err != nil {
-		return err
-	}
-	// Queue saturation or shutdown cannot discard an accepted message: the
-	// periodic worker (including after restart) reads the same SQLite outbox.
-	if outgoing.message.SendError == "" && outgoing.message.ChatID != SavedMessagesChatID {
-		m.async.trySubmit(func() { m.deliverOutgoing(outgoing) })
-	}
-	return nil
+	return m.SendMessageWithMarkup(to, text, filePaths, ttlSeconds, nil)
 }
 
 func (m *Messenger) SendMessageSync(to, text string, filePaths []string, ttlSeconds int) error {
@@ -87,6 +82,8 @@ func (m *Messenger) SendMessageSync(to, text string, filePaths []string, ttlSeco
 
 // RetryMessage replaces a saved failure only after its delivery payload is durable.
 func (m *Messenger) RetryMessage(msgID string) (*ChatMessage, error) {
+	m.messageEditMu.Lock()
+	defer m.messageEditMu.Unlock()
 	data, err := m.store.GetMessage(msgID)
 	if err != nil {
 		return nil, err
@@ -356,6 +353,13 @@ func (m *Messenger) collectAndProcessMessage(msgID string, records []muninn.Chun
 		}
 	}
 
+	if payload.Edit != nil {
+		if err := m.receiveMessageEdit(msgID, senderPeer.Key(), chatID, payload.Edit); err != nil {
+			return
+		}
+		_ = m.store.DeleteFailedMessage(msgID)
+		return true
+	}
 	displayText := m.checkInviteText(payload.Text)
 
 	for _, f := range payload.Files {
@@ -363,12 +367,16 @@ func (m *Messenger) collectAndProcessMessage(msgID string, records []muninn.Chun
 	}
 
 	decryptedMsg := ChatMessage{
-		From:      senderPeer.Login,
-		ChatID:    chatID,
-		Text:      displayText,
-		Timestamp: payload.Timestamp,
-		MsgID:     msgID,
-		Files:     payload.Files,
+		AuthorKey: senderPeer.Key(), Revision: payload.Revision, RevisionID: payload.RevisionID, EditedAt: payload.EditedAt,
+		From:            senderPeer.Login,
+		ChatID:          chatID,
+		Text:            displayText,
+		Timestamp:       payload.Timestamp,
+		MsgID:           msgID,
+		Files:           payload.Files,
+		ReplyMarkup:     payload.ReplyMarkup,
+		ReplyParameters: payload.ReplyParameters,
+		CallbackQuery:   payload.CallbackQuery,
 	}
 
 	jsonData, _ := json.Marshal(decryptedMsg)
@@ -377,6 +385,9 @@ func (m *Messenger) collectAndProcessMessage(msgID string, records []muninn.Chun
 		return
 	}
 	_ = m.store.DeleteFailedMessage(msgID)
+	if latest, err := m.store.GetMessage(msgID); err == nil {
+		_ = json.Unmarshal(latest, &decryptedMsg)
+	}
 
 	m.msgSubsMu.Lock()
 	for _, sub := range m.msgSubs {

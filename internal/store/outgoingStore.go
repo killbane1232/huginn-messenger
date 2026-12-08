@@ -1,6 +1,7 @@
 package store
 
 import (
+	"database/sql"
 	"fmt"
 	"time"
 )
@@ -45,6 +46,13 @@ func (s *SQLiteStore) queueOutgoing(msgID, login, sender, chatID string, data []
 		}
 		return ErrDeletedMessage
 	}
+	if err := queueMessageChunks(tx, chatID, chunks); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func queueMessageChunks(tx *sql.Tx, chatID string, chunks []PendingChunk) error {
 	for _, c := range chunks {
 		if len(c.Data) == 0 || c.TTLSeconds <= 0 {
 			return fmt.Errorf("invalid outgoing chunk")
@@ -66,5 +74,5 @@ func (s *SQLiteStore) queueOutgoing(msgID, login, sender, chatID string, data []
 			return err
 		}
 	}
-	return tx.Commit()
+	return nil
 }
