@@ -351,6 +351,7 @@ func messenger_get_me(handle C.long) *C.char {
 		"id":       inst.m.ID,
 		"username": inst.m.Username,
 		"peer_id":  inst.cfg.PeerID,
+		"peer_key": inst.m.Key,
 	}
 	data, _ := json.Marshal(resp)
 	return C.CString(string(data))
