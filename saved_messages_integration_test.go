@@ -50,6 +50,21 @@ func TestSavedMessagesReplicateWhileConnectedWithoutDelivery(t *testing.T) {
 	if lastStateCheckFromDB(t, primaryDB, replica.ID).IsZero() {
 		t.Fatal("initial state sync did not finish")
 	}
+	// Private names must also propagate after the initial checkpoint, both ways.
+	if err := primary.SetPeerName("bob:signature", "Мой Боб"); err != nil {
+		t.Fatal(err)
+	}
+	if err := replica.SetPeerName("carol:signature", "Моя Кэрол"); err != nil {
+		t.Fatal(err)
+	}
+	hasName := func(m *messenger.Messenger, key, name string) bool {
+		for _, p := range m.GetPeers() {
+			if p.Key() == key && p.CustomName == name {
+				return true
+			}
+		}
+		return false
+	}
 	// Save after the initial snapshot has been acknowledged, without disconnecting.
 	contents := bytes.Repeat([]byte("private file contents\n"), 300)
 	path := filepath.Join(t.TempDir(), "saved.txt")
@@ -73,12 +88,15 @@ func TestSavedMessagesReplicateWhileConnectedWithoutDelivery(t *testing.T) {
 				copiedPath = msg.Files[0].FilePath
 			}
 		}
-		if len(messages) == 2 && len(primary.GetMessages(messenger.SavedMessagesChatID)) == 2 && copiedPath != "" {
+		if len(messages) == 2 && len(primary.GetMessages(messenger.SavedMessagesChatID)) == 2 && copiedPath != "" && hasName(replica, "bob:signature", "Мой Боб") && hasName(primary, "carol:signature", "Моя Кэрол") {
 			break
 		}
 		time.Sleep(100 * time.Millisecond)
 	}
 	for _, m := range []*messenger.Messenger{primary, replica} {
+		if !hasName(m, "bob:signature", "Мой Боб") || !hasName(m, "carol:signature", "Моя Кэрол") {
+			t.Fatal("private names did not replicate bidirectionally")
+		}
 		if got := m.GetMessages(messenger.SavedMessagesChatID); len(got) != 2 {
 			t.Fatalf("device %s history: %+v", m.ID, got)
 		}
@@ -101,6 +119,9 @@ func TestSavedMessagesReplicateWhileConnectedWithoutDelivery(t *testing.T) {
 	}
 	if got := stranger.GetMessages(messenger.SavedMessagesChatID); len(got) != 0 {
 		t.Fatalf("notes leaked to another account: %+v", got)
+	}
+	if hasName(stranger, "bob:signature", "Мой Боб") || hasName(stranger, "carol:signature", "Моя Кэрол") {
+		t.Fatal("private names leaked to another account")
 	}
 	mn.mu.Lock()
 	registeredChunks := len(mn.chunks)

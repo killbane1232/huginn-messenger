@@ -67,6 +67,8 @@ func NewClient(baseURL string) *Client {
 }
 
 type Peer struct {
+	// CustomName is private UI metadata and must never enter directory/wire JSON.
+	CustomName      string    `json:"-"`
 	SignalConnected bool      `json:"signal_connected,omitempty"`
 	ID              string    `json:"id"`
 	IDS             []string  `json:"IDS"`

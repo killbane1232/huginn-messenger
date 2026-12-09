@@ -9,6 +9,7 @@ import (
 // MessageReplicationDelta contains the messages that existed locally during a
 // bounded interval. Checkpoint is the inclusive upper bound of that interval.
 type MessageReplicationDelta struct {
+	PeerNames  []PeerName          `json:"peer_names,omitempty"`
 	Version    int                 `json:"version"`
 	Checkpoint int64               `json:"checkpoint"`
 	Messages   []ReplicatedMessage `json:"messages"`
@@ -107,12 +108,24 @@ func (s *SQLiteStore) ExportMessagesForStateSync(since, checkpoint time.Time) (M
 	if err := rows.Err(); err != nil {
 		return MessageReplicationDelta{}, fmt.Errorf("iterate state sync messages: %w", err)
 	}
+	if err := rows.Close(); err != nil {
+		return MessageReplicationDelta{}, err
+	}
+	delta.PeerNames, err = readPeerNames(s.db, sinceUnixMicro, checkpointUnixMicro)
+	if err != nil {
+		return MessageReplicationDelta{}, err
+	}
 	return delta, nil
 }
 
 // ImportStateSyncMessages inserts missing messages and merges newer revisions
 // while preserving device-local attachment paths.
 func (s *SQLiteStore) ImportStateSyncMessages(messages []ReplicatedMessage) ([]ReplicatedMessage, error) {
+	return s.ImportStateSyncDelta(MessageReplicationDelta{Messages: messages})
+}
+
+// ImportStateSyncDelta commits messages and private names together before acknowledgement.
+func (s *SQLiteStore) ImportStateSyncDelta(delta MessageReplicationDelta) ([]ReplicatedMessage, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -123,8 +136,11 @@ func (s *SQLiteStore) ImportStateSyncMessages(messages []ReplicatedMessage) ([]R
 	defer tx.Rollback()
 	importedAt := time.Now().UTC().UnixMicro()
 
-	inserted := make([]ReplicatedMessage, 0, len(messages))
-	for _, message := range messages {
+	if err := importPeerNames(tx, delta.PeerNames, importedAt); err != nil {
+		return nil, err
+	}
+	inserted := make([]ReplicatedMessage, 0, len(delta.Messages))
+	for _, message := range delta.Messages {
 		stored, changed, err := importReplicatedMessage(tx, message, importedAt)
 		if err != nil {
 			return nil, fmt.Errorf("import state sync message: %w", err)

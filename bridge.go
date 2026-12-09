@@ -259,15 +259,7 @@ func (inst *instance) eventLoop() {
 			if peers == nil {
 				peers = []muninn.Peer{}
 			}
-			type peerResp struct {
-				muninn.Peer
-				Online bool `json:"online"`
-			}
-			resp := make([]peerResp, len(peers))
-			for i, p := range peers {
-				resp[i] = peerResp{Peer: p, Online: inst.m.IsPeerOnline(p.ID)}
-			}
-			data, _ := json.Marshal(resp)
+			data, _ := json.Marshal(peerResponses(inst, peers))
 			inst.pushEvent("peers", data)
 
 		case msg := <-msgCh:
@@ -358,6 +350,7 @@ func messenger_get_me(handle C.long) *C.char {
 }
 
 type peerWithOnline struct {
+	CustomName string `json:"custom_name,omitempty"`
 	muninn.Peer
 	Online bool `json:"online"`
 }
@@ -366,12 +359,16 @@ func peersToJSON(inst *instance, peers []muninn.Peer) *C.char {
 	if peers == nil {
 		return C.CString("[]")
 	}
+	data, _ := json.Marshal(peerResponses(inst, peers))
+	return C.CString(string(data))
+}
+
+func peerResponses(inst *instance, peers []muninn.Peer) []peerWithOnline {
 	resp := make([]peerWithOnline, len(peers))
 	for i, p := range peers {
-		resp[i] = peerWithOnline{Peer: p, Online: inst.m.IsPeerOnline(p.ID)}
+		resp[i] = peerWithOnline{Peer: p, Online: inst.m.IsPeerOnline(p.ID), CustomName: p.CustomName}
 	}
-	data, _ := json.Marshal(resp)
-	return C.CString(string(data))
+	return resp
 }
 
 func errorJSON(msg string) *C.char {
@@ -987,6 +984,18 @@ func messenger_ack_notification(handle C.long, id *C.char) *C.char {
 		return errorJSON("invalid handle")
 	}
 	if err := inst.m.AckNotification(C.GoString(id)); err != nil {
+		return errorJSON(err.Error())
+	}
+	return okJSON()
+}
+
+//export messenger_set_peer_name
+func messenger_set_peer_name(handle C.long, peerKey, name *C.char) *C.char {
+	inst := getInstance(int64(handle))
+	if inst == nil {
+		return errorJSON("invalid handle")
+	}
+	if err := inst.m.SetPeerName(C.GoString(peerKey), C.GoString(name)); err != nil {
 		return errorJSON(err.Error())
 	}
 	return okJSON()
