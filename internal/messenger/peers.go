@@ -28,49 +28,19 @@ func (m *Messenger) peerRefreshLoop() {
 }
 
 func (m *Messenger) SearchPeers(query string) []muninn.Peer {
-	seen := make(map[string]*muninn.Peer)
-	q := strings.ToLower(query)
-
-	stored, err := m.store.SearchStoredPeers(query)
-	if err == nil {
-		for _, s := range stored {
-			if s.Key() == m.Key {
-				continue
-			}
-			seen[s.Key()] = &s
-		}
+	// Searching must never enumerate the directory or import remote contacts.
+	// Unknown recipients are resolved separately by their exact shared key.
+	q := strings.ToLower(strings.TrimSpace(query))
+	stored, err := m.store.GetStoredPeers()
+	result := make([]muninn.Peer, 0, len(stored))
+	if err != nil {
+		return result
 	}
-
-	muninnPeers, err := m.muninnClient.List(m.ctx)
-	if err == nil {
-		for _, p := range muninnPeers {
-			if p.Key() == m.Key {
-				continue
-			}
-			if strings.Contains(strings.ToLower(p.Key()), q) {
-				m.upsertPeer(p.ID, p.Key(), p.Login, p.EncryptionKey, p.SignatureKey, p.LastSeen, p.TTLSeconds, false)
-				if existing, ok := seen[p.Key()]; ok {
-					if p.LastSeen.After(existing.LastSeen) {
-						existing.LastSeen = p.LastSeen
-					}
-					if p.EncryptionKey != "" {
-						existing.EncryptionKey = p.EncryptionKey
-					}
-					if p.SignatureKey != "" {
-						existing.SignatureKey = p.SignatureKey
-					}
-					existing.TTLSeconds = p.TTLSeconds
-				} else {
-					cp := p
-					seen[p.Key()] = &cp
-				}
-			}
+	for _, s := range stored {
+		p := s.ToMuninnPeer()
+		if p.Key() != m.Key && strings.Contains(strings.ToLower(p.Key()), q) {
+			result = append(result, p)
 		}
-	}
-
-	result := make([]muninn.Peer, 0, len(seen))
-	for _, p := range seen {
-		result = append(result, *p)
 	}
 	return result
 }
