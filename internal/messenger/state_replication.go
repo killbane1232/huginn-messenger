@@ -382,10 +382,13 @@ func (m *Messenger) finishStateSyncImport(peerID string, transfer *stateSyncInco
 		m.failStateSyncImport(peerID, transfer, fmt.Errorf("state sync checkpoint mismatch"))
 		return
 	}
-	inserted, err := m.store.ImportStateSyncMessages(delta.Messages)
+	inserted, err := m.store.ImportStateSyncDelta(delta)
 	if err != nil {
 		m.failStateSyncImport(peerID, transfer, err)
 		return
+	}
+	if len(delta.PeerNames) > 0 {
+		m.publishPeers()
 	}
 	if len(inserted) > 0 {
 		m.queueFileDownloads(inserted, peerID, m.Username)

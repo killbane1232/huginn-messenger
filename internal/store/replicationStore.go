@@ -26,10 +26,11 @@ type ReplicatedPeer struct {
 }
 
 type ReplicationSnapshot struct {
-	Version  int                 `json:"version"`
-	Messages []ReplicatedMessage `json:"messages"`
-	Peers    []ReplicatedPeer    `json:"peers"`
-	Groups   []GroupChat         `json:"groups"`
+	PeerNames []PeerName          `json:"peer_names,omitempty"`
+	Version   int                 `json:"version"`
+	Messages  []ReplicatedMessage `json:"messages"`
+	Peers     []ReplicatedPeer    `json:"peers"`
+	Groups    []GroupChat         `json:"groups"`
 }
 
 // Failed sends belong to the originating device until queued successfully.
@@ -51,6 +52,9 @@ func (s *SQLiteStore) ExportReplicationSnapshot() (ReplicationSnapshot, error) {
 		return ReplicationSnapshot{}, err
 	}
 	if snapshot.Peers, err = readReplicatedPeers(tx); err != nil {
+		return ReplicationSnapshot{}, err
+	}
+	if snapshot.PeerNames, err = readPeerNames(tx, 0, 1<<63-1); err != nil {
 		return ReplicationSnapshot{}, err
 	}
 	if snapshot.Groups, err = readReplicatedGroups(tx); err != nil {
@@ -161,6 +165,10 @@ func (s *SQLiteStore) ImportReplicationSnapshot(snapshot ReplicationSnapshot) er
 	}
 	defer tx.Rollback()
 	importedAt := time.Now().UTC().UnixMicro()
+
+	if err := importPeerNames(tx, snapshot.PeerNames, importedAt); err != nil {
+		return fmt.Errorf("import peer names: %w", err)
+	}
 
 	for _, message := range snapshot.Messages {
 		if _, _, err := importReplicatedMessage(tx, message, importedAt); err != nil {

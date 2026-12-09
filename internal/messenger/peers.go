@@ -36,9 +36,12 @@ func (m *Messenger) SearchPeers(query string) []muninn.Peer {
 	if err != nil {
 		return result
 	}
+	local := make([]muninn.Peer, 0, len(stored))
 	for _, s := range stored {
-		p := s.ToMuninnPeer()
-		if p.Key() != m.Key && strings.Contains(strings.ToLower(p.Key()), q) {
+		local = append(local, s.ToMuninnPeer())
+	}
+	for _, p := range m.withPeerNames(local) {
+		if p.Key() != m.Key && (strings.Contains(strings.ToLower(p.Key()), q) || strings.Contains(strings.ToLower(p.CustomName), q)) {
 			result = append(result, p)
 		}
 	}
@@ -94,6 +97,10 @@ func (m *Messenger) upsertPeer(peerID, peerKey, login, encryptionKey, signatureK
 	m.peers = m.PeerSlice()
 	m.mu.Unlock()
 
+	m.publishPeers()
+}
+
+func (m *Messenger) publishPeers() {
 	m.subsMu.Lock()
 	for _, ch := range m.peerSubs {
 		select {
@@ -106,14 +113,14 @@ func (m *Messenger) upsertPeer(peerID, peerKey, login, encryptionKey, signatureK
 
 func (m *Messenger) GetPeers() []muninn.Peer {
 	m.mu.RLock()
-	defer m.mu.RUnlock()
 	result := make([]muninn.Peer, 0, len(m.peers))
 	for _, p := range m.peers {
 		if p.Key() != m.Key {
 			result = append(result, p)
 		}
 	}
-	return result
+	m.mu.RUnlock()
+	return m.withPeerNames(result)
 }
 
 func (m *Messenger) IsPeerConnected(peerID string) bool {
@@ -334,4 +341,38 @@ func (m *Messenger) UnsubscribePeers(ch chan struct{}) {
 		}
 	}
 	m.subsMu.Unlock()
+}
+
+// SetPeerName affects only this account's private replicated state.
+func (m *Messenger) SetPeerName(key, name string) error {
+	if err := m.store.SetPeerName(key, name); err != nil {
+		return err
+	}
+	m.publishPeers()
+	return nil
+}
+
+func (m *Messenger) withPeerNames(peers []muninn.Peer) []muninn.Peer {
+	names, err := m.store.GetPeerNames()
+	if err != nil {
+		return peers
+	}
+	byKey := make(map[string]string, len(names))
+	for _, name := range names {
+		byKey[name.PeerKey] = name.Name
+	}
+	for i := range peers {
+		peers[i].CustomName = byKey[peers[i].Key()]
+		delete(byKey, peers[i].Key())
+	}
+	// A shared link can be renamed while offline, before delivery keys exist.
+	// Do not insert this placeholder into the delivery cache or stored_peers.
+	for _, name := range names {
+		if byKey[name.PeerKey] == "" || name.PeerKey == m.Key {
+			continue
+		}
+		login, signature, _ := strings.Cut(name.PeerKey, ":")
+		peers = append(peers, muninn.Peer{Login: login, SignatureKey: signature, CustomName: name.Name})
+	}
+	return peers
 }
