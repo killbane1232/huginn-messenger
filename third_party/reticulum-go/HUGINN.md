@@ -22,6 +22,14 @@ Frame writes have a 15-second deadline so a suspended/unreachable peer cannot
 block link teardown or core shutdown indefinitely. The reconnect driver preserves
 failures reported during its connection callback instead of losing the retry.
 Regression coverage: `pkg/interfaces/huginn_tcp_recovery_test.go`.
+
+The backbone hub blocks in epoll/kqueue until socket activity instead of waking
+every millisecond. A dedicated pipe wakes the event loop on shutdown, including
+shutdown before the first wait. Negative poller timeouts mean an indefinite wait;
+interrupted indefinite waits are retried. Regression coverage in
+`pkg/backbone/huginn_idle_test.go` checks idle blocking and shutdown races;
+`TestHubEchoAllBackends` also exercises sending again after idle periods.
+
 `HUGINN.patch` contains the production changes relative to the pinned commit;
 apply it with `git apply --unidiff-zero HUGINN.patch`.
 

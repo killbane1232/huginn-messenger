@@ -18,6 +18,7 @@ type poller interface {
 	Add(fd int, events int) error
 	Mod(fd int, events int) error
 	Del(fd int) error
+	// Native pollers wait indefinitely for an event when the timeout is negative.
 	Wait(timeoutMs int) ([]pollEvent, error)
 	Close() error
 }

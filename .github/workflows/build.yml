@@ -15,6 +15,7 @@ jobs:
         with:
           go-version-file: go.mod
       - run: go test ./...
+      - run: go -C third_party/reticulum-go test -race ./pkg/backbone
       - run: go -C third_party/reticulum-go test -race ./pkg/interfaces -run TestHuginn
       - run: RNS_INTEGRATION=1 go test -race -timeout 3m ./internal/rnsnet
 
