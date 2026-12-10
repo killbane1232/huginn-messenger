@@ -110,14 +110,19 @@ func testHubEcho(t *testing.T, backend Backend) {
 		t.Fatal("accept timeout")
 	}
 
-	clientStream.QueueSend(payload)
-	select {
-	case rcv := <-got:
-		if !bytes.Equal(rcv, payload) {
-			t.Fatalf("payload mismatch len=%d", len(rcv))
+	for round := range 3 {
+		// Let the event loop return to its idle wait before arming another write.
+		time.Sleep(20 * time.Millisecond)
+		payload[0] = byte(round)
+		clientStream.QueueSend(payload)
+		select {
+		case rcv := <-got:
+			if !bytes.Equal(rcv, payload) {
+				t.Fatalf("round %d: payload mismatch len=%d", round, len(rcv))
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatalf("round %d: echo timeout after idle", round)
 		}
-	case <-time.After(3 * time.Second):
-		t.Fatal("echo timeout")
 	}
 }
 

@@ -58,9 +58,20 @@ func (p *kqueuePoller) Del(fd int) error {
 }
 
 func (p *kqueuePoller) Wait(timeoutMs int) ([]pollEvent, error) {
-	timespec := unix.NsecToTimespec(int64(timeoutMs) * int64(time.Millisecond))
+	var timeout *unix.Timespec
+	if timeoutMs >= 0 {
+		timespec := unix.NsecToTimespec(int64(timeoutMs) * int64(time.Millisecond))
+		timeout = &timespec
+	}
 	events := make([]unix.Kevent_t, 64)
-	n, err := unix.Kevent(p.fd, nil, events, &timespec)
+	var n int
+	var err error
+	for {
+		n, err = unix.Kevent(p.fd, nil, events, timeout)
+		if err != syscall.EINTR || timeoutMs >= 0 {
+			break
+		}
+	}
 	if err != nil {
 		if err == syscall.EINTR {
 			return nil, nil

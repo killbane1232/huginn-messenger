@@ -23,6 +23,7 @@ jobs:
       - if: startsWith(github.ref, 'refs/tags/')
         run: sh scripts/check-rns-release.sh "$GITHUB_REF_NAME"
       - run: go test ./...
+      - run: go -C third_party/reticulum-go test -race ./pkg/backbone
       - run: go -C third_party/reticulum-go test -race ./pkg/interfaces -run TestHuginn
       - run: go test -race ./internal/rnsnet
       - run: RNS_INTEGRATION=1 go test -race -timeout 3m ./internal/rnsnet

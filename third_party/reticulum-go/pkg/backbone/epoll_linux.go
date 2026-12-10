@@ -50,7 +50,14 @@ func (p *epollPoller) Del(fd int) error {
 
 func (p *epollPoller) Wait(timeoutMs int) ([]pollEvent, error) {
 	events := make([]unix.EpollEvent, 64)
-	n, err := unix.EpollWait(p.fd, events, timeoutMs)
+	var n int
+	var err error
+	for {
+		n, err = unix.EpollWait(p.fd, events, timeoutMs)
+		if err != syscall.EINTR || timeoutMs >= 0 {
+			break
+		}
+	}
 	if err != nil {
 		if err == syscall.EINTR {
 			return nil, nil

@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"os"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -43,6 +44,8 @@ type Hub struct {
 	acceptListeners []net.Listener
 
 	stop         chan struct{}
+	stopRead     *os.File
+	stopWrite    *os.File
 	stopOnce     sync.Once
 	shutdownOnce sync.Once
 	wg           sync.WaitGroup
@@ -53,6 +56,10 @@ func newHub(backend Backend) (*Hub, error) {
 	if err != nil {
 		return nil, err
 	}
+	return newHubWithPoller(backend, p)
+}
+
+func newHubWithPoller(backend Backend, p poller) (*Hub, error) {
 	h := &Hub{
 		backend: backend,
 		poller:  p,
@@ -61,6 +68,21 @@ func newHub(backend Backend) (*Hub, error) {
 		stop:    make(chan struct{}),
 	}
 	if !h.goMode {
+		// Closing the writer makes the reader ready on both epoll and kqueue.
+		// Readiness is retained if Close happens before the first Wait, so an
+		// otherwise idle hub can wait indefinitely without losing its wakeup.
+		r, w, err := os.Pipe()
+		if err != nil {
+			_ = p.Close()
+			return nil, fmt.Errorf("backbone shutdown pipe: %w", err)
+		}
+		if err := p.Add(int(r.Fd()), evRead); err != nil {
+			_ = r.Close()
+			_ = w.Close()
+			_ = p.Close()
+			return nil, fmt.Errorf("register backbone shutdown pipe: %w", err)
+		}
+		h.stopRead, h.stopWrite = r, w
 		h.wg.Add(1)
 		go h.loop()
 	}
@@ -339,12 +361,18 @@ func (h *Hub) removeStream(fd int) {
 func (h *Hub) Close() {
 	h.shutdownOnce.Do(func() {
 		h.stopOnce.Do(func() { close(h.stop) })
+		if h.stopWrite != nil {
+			_ = h.stopWrite.Close()
+		}
 		h.closeAllAcceptListeners()
 		h.closeAllStreams()
 		h.wg.Wait()
 		if h.poller != nil {
 			_ = h.poller.Close()
 			h.poller = nil
+		}
+		if h.stopRead != nil {
+			_ = h.stopRead.Close()
 		}
 	})
 }
@@ -384,15 +412,15 @@ func (h *Hub) loop() {
 		if h.poller == nil {
 			return
 		}
-		events, err := h.poller.Wait(1)
+		events, err := h.poller.Wait(-1)
+		select {
+		case <-h.stop:
+			return
+		default:
+		}
 		if err != nil {
-			select {
-			case <-h.stop:
-				return
-			default:
-				debug.Log(debug.DebugError, "backbone poll", "error", err)
-				continue
-			}
+			debug.Log(debug.DebugError, "backbone poll", "error", err)
+			continue
 		}
 		for _, ev := range events {
 			if ev.events&evHangup != 0 {
