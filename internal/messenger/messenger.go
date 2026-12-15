@@ -153,6 +153,7 @@ type Messenger struct {
 	legacy            legacyDevice
 	messageEditMu     sync.Mutex
 	rnsConnected      atomic.Bool
+	rnsLastSuccess    atomic.Pointer[time.Time]
 	rnsInboxServer    atomic.Value
 	rnsScanJobs       chan rnsInboxScan
 	rnsScanResults    chan rnsInboxScan
@@ -223,6 +224,11 @@ func New(username string, muninnClient *muninn.Client, dbPath string, opts ...Me
 		opt(&o)
 	}
 
+	if o.network == nil && o.rnsConfig != "" {
+		if err := rnsnet.ValidateConfig(o.rnsConfig); err != nil {
+			return nil, err
+		}
+	}
 	st, err := store.New(dbPath)
 	if err != nil {
 		return nil, fmt.Errorf("open store: %w", err)
@@ -304,6 +310,23 @@ func New(username string, muninnClient *muninn.Client, dbPath string, opts ...Me
 		muninnClient = muninn.NewClient(addresses[0])
 	}
 
+	// A saved path is a selection, even if it originally came from a default.
+	// Losing the file must not silently replace the user's interface settings.
+	if o.rnsConfig != "" {
+		appCfg.RNSConfig = o.rnsConfig
+	} else if appCfg.RNSConfig == "" {
+		appCfg.RNSConfig = dbPath + ".rns/config"
+		if network == nil {
+			if err := rnsnet.InitDefaultConfig(appCfg.RNSConfig); err != nil {
+				return nil, err
+			}
+		}
+	} else if network == nil {
+		if err := rnsnet.ValidateConfig(appCfg.RNSConfig); err != nil {
+			return nil, fmt.Errorf("saved RNS configuration: %w", err)
+		}
+	}
+
 	var signPub ed25519.PublicKey
 	var signPriv ed25519.PrivateKey
 	var encPriv, encPub []byte
@@ -334,12 +357,6 @@ func New(username string, muninnClient *muninn.Client, dbPath string, opts ...Me
 		}
 	}
 
-	if o.rnsConfig != "" {
-		appCfg.RNSConfig = o.rnsConfig
-	}
-	if appCfg.RNSConfig == "" {
-		appCfg.RNSConfig = dbPath + ".rns/config"
-	}
 	if network == nil {
 		n, err := rnsnet.New(appCfg.RNSConfig, dbPath+".rns/identity", rnsnet.PeerService)
 		if err != nil {
@@ -874,6 +891,11 @@ func (m *Messenger) SaveConfig(cfg *config.Config) error {
 	}
 	m.configMu.Lock()
 	defer m.configMu.Unlock()
+	if saved.RNSConfig != "" && (m.appConfig == nil || saved.RNSConfig != m.appConfig.RNSConfig) {
+		if err := rnsnet.ValidateConfig(saved.RNSConfig); err != nil {
+			return err
+		}
+	}
 	if err := m.store.SaveAppConfig(saved); err != nil {
 		return err
 	}

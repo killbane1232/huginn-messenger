@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"errors"
 	"fmt"
 	"net"
 	"os"
@@ -175,5 +176,79 @@ func TestRNSProcess(t *testing.T) {
 	got, err := restarted.Call(context.Background(), target, "/echo", payload)
 	if err != nil || !bytes.Equal(got, payload) {
 		t.Fatalf("RPC after restart: %v, payload bytes=%d", err, len(got))
+	}
+}
+
+func TestExplicitConfigNeverCreatesState(t *testing.T) {
+	root := t.TempDir()
+	path := filepath.Join(root, "typo", "config")
+	identity := filepath.Join(root, "keys", "id")
+	for _, test := range []struct {
+		path    string
+		missing bool
+	}{
+		{path, true}, {root, false}, {"   ", false},
+	} {
+		n, err := New(test.path, identity, PeerService)
+		if n != nil {
+			n.Close()
+		}
+		if err == nil || !strings.Contains(err.Error(), "RNS") {
+			t.Fatalf("invalid path %q: %v", test.path, err)
+		}
+		if test.missing && (!errors.Is(err, os.ErrNotExist) || !strings.Contains(err.Error(), test.path)) {
+			t.Fatal(err)
+		}
+		if activeInstance.Load() {
+			t.Fatal("failed start claimed process instance")
+		}
+	}
+	for _, dir := range []string{"typo", "keys"} {
+		if _, err := os.Stat(filepath.Join(root, dir)); !os.IsNotExist(err) {
+			t.Fatalf("unexpected %s after failure: %v", dir, err)
+		}
+	}
+}
+
+func TestDefaultConfigOnlyInitializesOnce(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "state", "config")
+	if err := InitDefaultConfig(path); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := readConfig(path)
+	if err != nil || hasEnabledInterface(cfg) {
+		t.Fatalf("default must be isolated: %v", err)
+	}
+	if info, err := os.Stat(path); err != nil || info.Mode().Perm()&0077 != 0 {
+		t.Fatal("configuration is not private", err)
+	}
+	for _, enabled := range []string{"No", "Yes"} {
+		want := "[interfaces]\n [[Local]]\n type = TCPClientInterface\n enabled = " + enabled + "\n target_host = 127.0.0.1\n target_port = 4242\n"
+		if err := os.WriteFile(path, []byte(want), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if err := InitDefaultConfig(path); err != nil {
+			t.Fatal(err)
+		}
+		if got, err := os.ReadFile(path); err != nil || string(got) != want {
+			t.Fatal("existing file changed", err)
+		}
+		if cfg, err := readConfig(path); err != nil || hasEnabledInterface(cfg) != (enabled == "Yes") {
+			t.Fatalf("enabled=%s: %v", enabled, err)
+		}
+	}
+}
+
+func TestDefaultConfigDoesNotFollowDanglingSymlink(t *testing.T) {
+	dir := t.TempDir()
+	path, target := filepath.Join(dir, "config"), filepath.Join(dir, "missing")
+	if err := os.Symlink(target, path); err != nil {
+		t.Skip(err)
+	}
+	if err := InitDefaultConfig(path); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(target); !os.IsNotExist(err) {
+		t.Fatal("created symlink target")
 	}
 }

@@ -22,10 +22,17 @@ type BotEvent struct {
 	Data json.RawMessage `json:"data"`
 }
 
+type BotStatus struct {
+	Connected     bool   `json:"connected"`
+	QueueDepth    int64  `json:"queue_depth"`
+	LastPollAgeMS *int64 `json:"last_poll_age_ms"`
+}
+
 type BotUpdate struct {
-	Cursor int64     `json:"cursor"`
-	ID     int64     `json:"update_id,omitempty"`
-	Event  *BotEvent `json:"event"`
+	Status *BotStatus `json:"status,omitempty"`
+	Cursor int64      `json:"cursor"`
+	ID     int64      `json:"update_id,omitempty"`
+	Event  *BotEvent  `json:"event"`
 }
 
 type BotRequest struct {
@@ -157,4 +164,17 @@ func (s *SQLiteStore) BotUpdate(req BotRequest) (BotUpdate, error) {
 		}
 	}
 	return result, tx.Commit()
+}
+
+// BotQueueDepth counts retained events without creating a subscription, offering
+// an event, or changing the acknowledgement of an existing reader.
+func (s *SQLiteStore) BotQueueDepth() (int64, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.botOwner == "" {
+		return 0, errors.New("bot updates are not enabled")
+	}
+	var count int64
+	err := s.db.QueryRow("SELECT count(*) FROM bot_updates WHERE owner=?", s.botOwner).Scan(&count)
+	return count, err
 }
