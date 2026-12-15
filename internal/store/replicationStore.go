@@ -4,6 +4,8 @@ import (
 	"database/sql"
 	"fmt"
 	"time"
+
+	"github.com/killbane1232/huginn-messenger/internal/config"
 )
 
 type ReplicatedMessage struct {
@@ -164,6 +166,43 @@ func (s *SQLiteStore) ImportReplicationSnapshot(snapshot ReplicationSnapshot) er
 		return fmt.Errorf("begin replication import: %w", err)
 	}
 	defer tx.Rollback()
+	if err := importSnapshot(tx, snapshot); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// ImportProfile commits the local account and its history as one unit. An
+// older peer can supply keys without a snapshot (version zero).
+func (s *SQLiteStore) ImportProfile(snapshot ReplicationSnapshot, keys string, cfg *config.Config) error {
+	if keys == "" || cfg == nil || cfg.Username == "" || cfg.PeerID == "" {
+		return fmt.Errorf("incomplete account profile")
+	}
+	if snapshot.Version != 0 && snapshot.Version != 1 {
+		return fmt.Errorf("unsupported replication snapshot version %d", snapshot.Version)
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if snapshot.Version == 1 {
+		if err := importSnapshot(tx, snapshot); err != nil {
+			return fmt.Errorf("import profile snapshot: %w", err)
+		}
+	}
+	if _, err := tx.Exec(setConfigSQL, ConfigCryptoKeys, keys); err != nil {
+		return fmt.Errorf("save profile keys: %w", err)
+	}
+	if err := saveAppConfig(tx, cfg); err != nil {
+		return fmt.Errorf("save profile config: %w", err)
+	}
+	return tx.Commit()
+}
+
+func importSnapshot(tx *sql.Tx, snapshot ReplicationSnapshot) error {
 	importedAt := time.Now().UTC().UnixMicro()
 
 	if err := importPeerNames(tx, snapshot.PeerNames, importedAt); err != nil {
@@ -219,8 +258,5 @@ func (s *SQLiteStore) ImportReplicationSnapshot(snapshot ReplicationSnapshot) er
 		}
 	}
 
-	if err := tx.Commit(); err != nil {
-		return fmt.Errorf("commit replication import: %w", err)
-	}
 	return nil
 }

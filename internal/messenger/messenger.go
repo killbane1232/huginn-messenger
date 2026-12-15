@@ -807,9 +807,15 @@ func copyConfig(cfg *config.Config) *config.Config {
 	return &copy
 }
 
-func (m *Messenger) SaveConfig(cfg *config.Config) error {
+func (m *Messenger) validatedConfig(cfg *config.Config) (*config.Config, error) {
 	if cfg == nil {
-		return fmt.Errorf("config is nil")
+		return nil, fmt.Errorf("config is nil")
+	}
+	if strings.ContainsRune(cfg.RNSConfig, 0) {
+		return nil, fmt.Errorf("invalid RNS configuration path")
+	}
+	if cfg.ChunkTTL != "" && !config.ValidChunkTTL(cfg.ChunkTTL) {
+		return nil, fmt.Errorf("invalid chunk TTL: use 1d, 1w or 1m")
 	}
 	saved := copyConfig(cfg)
 	// Device addresses are derived from the local RNS identity.
@@ -822,13 +828,21 @@ func (m *Messenger) SaveConfig(cfg *config.Config) error {
 	}
 	addresses, err := muninn.NormalizeServers(addresses)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if len(addresses) == 0 {
-		return ErrMuninnAddressRequired
+		return nil, ErrMuninnAddressRequired
 	}
 	saved.MuninnAddr = addresses[0]
 	saved.MuninnServers = addresses[1:]
+	return saved, nil
+}
+
+func (m *Messenger) SaveConfig(cfg *config.Config) error {
+	saved, err := m.validatedConfig(cfg)
+	if err != nil {
+		return err
+	}
 	m.configMu.Lock()
 	defer m.configMu.Unlock()
 	if err := m.store.SaveAppConfig(saved); err != nil {
@@ -838,7 +852,7 @@ func (m *Messenger) SaveConfig(cfg *config.Config) error {
 	// A replacement excluding the active server takes effect on recreation.
 	// Do not reinsert a server that the user explicitly removed.
 	if m.muninnClient != nil && containsMuninn(saved, m.muninnClient.BaseURL()) {
-		m.muninnClient.SetServers(addresses)
+		m.muninnClient.SetServers(append([]string{saved.MuninnAddr}, saved.MuninnServers...))
 	}
 	return nil
 }
