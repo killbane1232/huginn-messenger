@@ -18,6 +18,7 @@ import (
 	"github.com/killbane1232/huginn-messenger/internal/config"
 	"github.com/killbane1232/huginn-messenger/internal/messenger"
 	"github.com/killbane1232/huginn-messenger/internal/muninn"
+	"github.com/killbane1232/huginn-messenger/internal/rnsnet"
 )
 
 type instance struct {
@@ -129,6 +130,12 @@ func createMessengerConfigured(replaceExisting, botUpdates bool, goUser, goMunin
 	}
 	if _, err := muninn.NormalizeServers(candidates); err != nil {
 		return -4
+	}
+	if replaceExisting && rnsConfig != "" {
+		if err := rnsnet.ValidateConfig(rnsConfig); err != nil {
+			log.Printf("messenger_create: %v", err)
+			return -2
+		}
 	}
 	if replaceExisting {
 		// Opt-in ownership transfer is scoped to this database; another client's

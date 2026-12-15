@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"os"
 	"path/filepath"
 	"strings"
@@ -15,6 +16,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"git.quad4.io/reticulum/Reticulum-Go/pkg/common"
 	"git.quad4.io/reticulum/Reticulum-Go/pkg/destination"
 	"git.quad4.io/reticulum/Reticulum-Go/pkg/identity"
 	"git.quad4.io/reticulum/Reticulum-Go/pkg/link"
@@ -69,11 +71,75 @@ func PeerID(id *identity.Identity) string {
 	return hex.EncodeToString(destination.Hash(id, "huginn", "peer", "v1"))
 }
 
-// configPath is an explicit RNS config FILE, keeping all stack state next to it.
-func New(configPath, keyPath, service string) (*Network, error) {
-	if configPath == "" {
+// InitDefaultConfig is for first run only, when the caller supplied no path.
+// Never truncate a configuration, including one created by a concurrent start.
+func InitDefaultConfig(path string) error {
+	if _, err := os.Lstat(path); err == nil {
+		return ValidateConfig(path)
+	} else if !os.IsNotExist(err) {
+		return fmt.Errorf("RNS configuration: %w", err)
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+		return fmt.Errorf("RNS configuration directory: %w", err)
+	}
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
+	if os.IsExist(err) {
+		return ValidateConfig(path)
+	}
+	if err != nil {
+		return fmt.Errorf("create RNS configuration: %w", err)
+	}
+	const template = "[reticulum]\n  share_instance = No\n  enable_transport = No\n[interfaces]\n"
+	_, writeErr := f.WriteString(template)
+	if err := errors.Join(writeErr, f.Close()); err != nil {
+		return fmt.Errorf("write RNS configuration %q: %w", path, err)
+	}
+	return nil
+}
+
+// ValidateConfig performs the same read as New without starting Reticulum or
+// touching its state. This is safe before committing settings or replacing a node.
+func ValidateConfig(path string) error {
+	_, err := readConfig(path)
+	return err
+}
+
+func readConfig(path string) (*common.ReticulumConfig, error) {
+	if strings.TrimSpace(path) == "" {
 		return nil, errors.New("RNS config path is required")
 	}
+	path, err := filepath.Abs(path)
+	if err != nil {
+		return nil, fmt.Errorf("RNS configuration path: %w", err)
+	}
+	info, err := os.Stat(path)
+	if os.IsNotExist(err) {
+		return nil, fmt.Errorf("RNS configuration file missing, check the path or supply an existing file: %w", err)
+	}
+	if err != nil {
+		return nil, fmt.Errorf("RNS configuration: %w", err)
+	}
+	if !info.Mode().IsRegular() {
+		return nil, fmt.Errorf("RNS configuration %q must be a regular file", path)
+	}
+	cfg, err := reticulumconfig.LoadConfig(path)
+	if err != nil {
+		return nil, fmt.Errorf("read RNS configuration %q: %w", path, err)
+	}
+	return cfg, nil
+}
+
+func hasEnabledInterface(cfg *common.ReticulumConfig) bool {
+	for _, iface := range cfg.Interfaces {
+		if iface != nil && iface.Enabled && iface.Type != "" {
+			return true
+		}
+	}
+	return false
+}
+
+// New opens an existing RNS config file. All stack state stays next to it.
+func New(configPath, keyPath, service string) (*Network, error) {
 	if !activeInstance.CompareAndSwap(false, true) {
 		return nil, errors.New("only one native RNS instance per process is supported")
 	}
@@ -83,22 +149,12 @@ func New(configPath, keyPath, service string) (*Network, error) {
 			activeInstance.Store(false)
 		}
 	}()
-	configPath, err := filepath.Abs(configPath)
+	cfg, err := readConfig(configPath)
 	if err != nil {
 		return nil, err
 	}
-	if err = os.MkdirAll(filepath.Dir(configPath), 0700); err != nil {
-		return nil, err
-	}
-	if _, err = os.Stat(configPath); os.IsNotExist(err) {
-		err = os.WriteFile(configPath, []byte("[reticulum]\n  share_instance = No\n  enable_transport = No\n[interfaces]\n"), 0600)
-		if err != nil {
-			return nil, err
-		}
-	}
-	cfg, err := reticulumconfig.LoadConfig(configPath)
-	if err != nil {
-		return nil, err
+	if !hasEnabledInterface(cfg) {
+		log.Printf("RNS configuration %q has no enabled interfaces. Configure and enable an interface under [interfaces], then restart to reach other nodes.", cfg.ConfigPath)
 	}
 	// The embedding application owns process permissions and lifetime.
 	cfg.EnableSandbox = false

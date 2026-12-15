@@ -79,7 +79,13 @@ func Parse() *Config {
 		known = v
 	}
 	flag.StringVar(&known, "muninn-servers", known, "comma-separated additional rns:// Muninn destinations")
-	flag.StringVar(&c.RNSConfig, "rns-config", c.RNSConfig, "path to native RNS config file")
+	flag.Func("rns-config", "path to an existing native RNS config file", func(value string) error {
+		if strings.TrimSpace(value) == "" {
+			return fmt.Errorf("expected a non-empty path")
+		}
+		c.RNSConfig = value
+		return nil
+	})
 	flag.BoolVar(&c.Stdio, "stdio", false, "serve local JSON commands on stdin/stdout")
 	flag.Parse()
 	c.MuninnServers = nil

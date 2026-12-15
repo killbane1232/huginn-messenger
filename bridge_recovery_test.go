@@ -24,6 +24,25 @@ func TestRecreatedFrontendReclaimsOnlyItsRNSCore(t *testing.T) {
 	defer messenger_destroy(old)
 	identity := getInstance(int64(old)).m.ID
 
+	// A path typo must not displace a working instance or alter its saved settings.
+	missing := filepath.Join(root, "typo", "config")
+	if rejected := createMessengerOwned(true, "replacement", destination, dbPath, "1w", "", nil, missing); rejected > 0 {
+		messenger_destroy(rejected)
+		t.Fatal("accepted a missing RNS configuration")
+	}
+	running := getInstance(int64(old))
+	if running == nil {
+		t.Fatal("typo stopped working core")
+	}
+	edit := running.m.Config()
+	edit.RNSConfig = missing
+	if err := running.m.SaveConfig(edit); err == nil || running.m.Config().RNSConfig != configPath {
+		t.Fatal("invalid setting replaced working path", err)
+	}
+	if _, err := os.Stat(filepath.Dir(missing)); !os.IsNotExist(err) {
+		t.Fatal("created typo directory")
+	}
+
 	// Simulate a fresh Dart isolate: its handle is zero while Go still owns RNS.
 	// Ordinary creation cannot start a second Reticulum instance in this process.
 	if duplicate := createMessenger("replacement", destination, dbPath, "1w", "", nil, configPath); duplicate > 0 {
