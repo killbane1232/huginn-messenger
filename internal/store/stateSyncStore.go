@@ -146,6 +146,13 @@ func (s *SQLiteStore) ImportStateSyncDelta(delta MessageReplicationDelta) ([]Rep
 			return nil, fmt.Errorf("import state sync message: %w", err)
 		}
 		if changed {
+			// Match state replication's published edits and private notes.
+			// Old incoming messages in an import are not new commands.
+			if stored.Updated || stored.ChatID == SavedMessagesChatID {
+				if err := s.enqueueBotMessage(tx, stored.MessageUID, stored.Updated); err != nil {
+					return nil, err
+				}
+			}
 			inserted = append(inserted, stored)
 		}
 	}

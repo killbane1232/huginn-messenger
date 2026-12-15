@@ -28,6 +28,7 @@ type instance struct {
 	eventMu            sync.Mutex
 	eventCallback      unsafe.Pointer
 	lastReadConnection string
+	botUpdates         bool
 }
 
 type Event struct {
@@ -86,11 +87,12 @@ func messenger_create_with_config(jsonConfig, dbPath *C.char) C.long {
 	var cfg struct {
 		config.Config
 		ReplaceExisting bool `json:"replace_existing"`
+		BotUpdates      bool `json:"bot_updates"`
 	}
 	if err := json.Unmarshal([]byte(C.GoString(jsonConfig)), &cfg); err != nil {
 		return -3
 	}
-	return createMessengerOwned(cfg.ReplaceExisting, cfg.Username, cfg.MuninnAddr, C.GoString(dbPath), cfg.ChunkTTL, cfg.PeerFlag, cfg.MuninnServers, cfg.RNSConfig)
+	return createMessengerConfigured(cfg.ReplaceExisting, cfg.BotUpdates, cfg.Username, cfg.MuninnAddr, C.GoString(dbPath), cfg.ChunkTTL, cfg.PeerFlag, cfg.MuninnServers, cfg.RNSConfig)
 }
 
 func createMessenger(goUser, goMuninn, goDB, goTTL, requestedPeerFlag string, servers []string, rnsConfig string) C.long {
@@ -98,6 +100,10 @@ func createMessenger(goUser, goMuninn, goDB, goTTL, requestedPeerFlag string, se
 }
 
 func createMessengerOwned(replaceExisting bool, goUser, goMuninn, goDB, goTTL, requestedPeerFlag string, servers []string, rnsConfig string) C.long {
+	return createMessengerConfigured(replaceExisting, false, goUser, goMuninn, goDB, goTTL, requestedPeerFlag, servers, rnsConfig)
+}
+
+func createMessengerConfigured(replaceExisting, botUpdates bool, goUser, goMuninn, goDB, goTTL, requestedPeerFlag string, servers []string, rnsConfig string) C.long {
 	instanceLifecycleMu.Lock()
 	defer instanceLifecycleMu.Unlock()
 	if goUser == "" {
@@ -153,6 +159,9 @@ func createMessengerOwned(replaceExisting bool, goUser, goMuninn, goDB, goTTL, r
 	}
 
 	var mOpts []messenger.MessengerOption
+	if botUpdates {
+		mOpts = append(mOpts, messenger.WithBotUpdates())
+	}
 	if requestedPeerFlag != "" {
 		mOpts = append(mOpts, messenger.WithPeerFlag(peerFlag))
 	}
@@ -202,10 +211,11 @@ func createMessengerOwned(replaceExisting bool, goUser, goMuninn, goDB, goTTL, r
 	log.Printf("config loaded from db, username=%s", cfg.Username)
 
 	inst := &instance{
-		m:      m,
-		cfg:    cfg,
-		events: make(chan Event, 100),
-		done:   make(chan struct{}),
+		m:          m,
+		cfg:        cfg,
+		events:     make(chan Event, 100),
+		done:       make(chan struct{}),
+		botUpdates: botUpdates,
 	}
 
 	go inst.eventLoop()
@@ -228,11 +238,17 @@ func parsePeerFlag(value string) (muninn.PeerFlag, bool) {
 
 func (inst *instance) eventLoop() {
 	peerCh := inst.m.SubscribePeers()
-	msgCh := inst.m.SubscribeMessages()
-	fileReadyCh := inst.m.SubscribeFileReady()
 	defer inst.m.UnsubscribePeers(peerCh)
-	defer inst.m.UnsubscribeMessages(msgCh)
-	defer inst.m.UnsubscribeFileReady(fileReadyCh)
+	var msgCh chan messenger.ChatMessage
+	var fileReadyCh chan messenger.FileReadyEvent
+	if !inst.botUpdates {
+		// Bots already persist messages and file completion in their original
+		// transactions, independently of these best-effort UI subscriptions.
+		msgCh = inst.m.SubscribeMessages()
+		fileReadyCh = inst.m.SubscribeFileReady()
+		defer inst.m.UnsubscribeMessages(msgCh)
+		defer inst.m.UnsubscribeFileReady(fileReadyCh)
+	}
 	lastConnection := ""
 	inst.pushConnectionState(&lastConnection)
 
@@ -285,6 +301,9 @@ func (inst *instance) pushConnectionState(last *string) {
 }
 
 func (inst *instance) pushEvent(typ string, data json.RawMessage) bool {
+	if inst.botUpdates {
+		return inst.m.StoreBotSnapshot(typ, data) == nil
+	}
 	inst.eventMu.Lock()
 	defer inst.eventMu.Unlock()
 	// Even a full event queue must wake the durable notification drain.

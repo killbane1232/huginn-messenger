@@ -31,6 +31,12 @@ func (m *Messenger) EditMessage(req EditMessageRequest) (*ChatMessage, error) {
 	if req.MessageID == "" || (req.Text == nil && len(req.ReplyMarkup) == 0) {
 		return nil, fmt.Errorf("message_id and text or reply_markup are required")
 	}
+	if req.ExpectedRevision == nil && req.ExpectedRevisionID != "" {
+		return nil, fmt.Errorf("expected_revision_id requires expected_revision")
+	}
+	if req.ExpectedRevision != nil && (*req.ExpectedRevision < 0 || (*req.ExpectedRevision > 0 && req.ExpectedRevisionID == "")) {
+		return nil, fmt.Errorf("invalid expected message version")
+	}
 	var markup *InlineKeyboardMarkup
 	if len(req.ReplyMarkup) > 0 {
 		if err := json.Unmarshal(req.ReplyMarkup, &markup); err != nil {

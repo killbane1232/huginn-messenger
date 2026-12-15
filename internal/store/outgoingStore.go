@@ -49,6 +49,9 @@ func (s *SQLiteStore) queueOutgoing(msgID, login, sender, chatID string, data []
 	if err := queueMessageChunks(tx, chatID, chunks); err != nil {
 		return err
 	}
+	if err := s.enqueueBotMessage(tx, msgID, false); err != nil {
+		return err
+	}
 	return tx.Commit()
 }
 

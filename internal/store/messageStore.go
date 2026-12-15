@@ -90,6 +90,9 @@ func (s *SQLiteStore) SaveMessage(msg_uid string, login string, senderLogin stri
 		ELSE 1 END`, msg_uid); err != nil {
 		return err
 	}
+	if err := s.enqueueBotMessage(tx, msg_uid, false); err != nil {
+		return err
+	}
 	return tx.Commit()
 }
 

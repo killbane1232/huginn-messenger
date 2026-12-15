@@ -24,8 +24,9 @@ type PendingChunk struct {
 }
 
 type SQLiteStore struct {
-	db *sql.DB
-	mu sync.Mutex
+	db       *sql.DB
+	mu       sync.Mutex
+	botOwner string
 }
 
 func New(path string) (*SQLiteStore, error) {

@@ -100,6 +100,7 @@ type messengerOpts struct {
 	peerFlag         muninn.PeerFlag
 	chunkTTL         string
 	defaultChunkTTL  string
+	botUpdates       bool
 }
 
 // WithChunkTTL explicitly replaces the saved default, including when resetting to 1w.
@@ -367,6 +368,9 @@ func New(username string, muninnClient *muninn.Client, dbPath string, opts ...Me
 		oldUsername = peerID
 	}
 	key := oldUsername + ":" + crypto.EncodeKey(signPub)
+	if o.botUpdates {
+		st.EnableBotUpdates(crypto.EncodeKey(signPub))
+	}
 	var legacy legacyDevice
 	if keysErr == nil {
 		legacy, err = rememberLegacyDevice(st, appCfg.PeerID, key)

@@ -137,6 +137,11 @@ func (s *SQLiteStore) ReceiveMessageEdit(transportID, author, chat, localKey str
 	if _, err := tx.Exec(`INSERT OR IGNORE INTO message_transport_receipts(transport_id) VALUES (?)`, transportID); err != nil {
 		return nil, false, err
 	}
+	if changed {
+		if err := s.enqueueBotMessage(tx, edit.MessageID, true); err != nil {
+			return nil, false, err
+		}
+	}
 	if err := tx.Commit(); err != nil {
 		return nil, false, err
 	}
@@ -171,6 +176,9 @@ func (s *SQLiteStore) QueueMessageEdit(id, transportID, chat string, previous, n
 		if _, err := tx.Exec(`INSERT INTO message_transport_receipts(transport_id) VALUES (?)`, transportID); err != nil {
 			return err
 		}
+	}
+	if err := s.enqueueBotMessage(tx, id, true); err != nil {
+		return err
 	}
 	return tx.Commit()
 }

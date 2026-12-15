@@ -125,6 +125,9 @@ func (s *SQLiteStore) CompleteDownload(fileID, localPath string, completedAt tim
 	if _, err = tx.Exec(`INSERT OR REPLACE INTO download_details(file_id,fingerprint,digest) VALUES(?,?,?)`, fileID, fingerprint, digest); err != nil {
 		return err
 	}
+	if err := s.enqueueBotFile(tx, fileID); err != nil {
+		return err
+	}
 	return tx.Commit()
 }
 
