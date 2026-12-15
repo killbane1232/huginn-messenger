@@ -447,38 +447,22 @@ func (m *Messenger) MarkMessageRead(msgID string) error {
 	return m.muninnClient.ReadChunk(m.ctx, req)
 }
 
+// Deprecated: use ReadMessages to distinguish read failures from empty chats.
 func (m *Messenger) GetMessages(peerID string) []ChatMessage {
-	dataList, err := m.store.GetMessages(peerID)
+	messages, err := m.ReadMessages(peerID)
 	if err != nil {
-		return nil
+		log.Printf("read history: %v", err)
 	}
-	result := make([]ChatMessage, 0, len(dataList))
-	for _, data := range dataList {
-		var msg ChatMessage
-		if err := json.Unmarshal(data, &msg); err != nil {
-			continue
-		}
-		m.restoreDownloadedFilePaths(&msg)
-		result = append(result, msg)
-	}
-	return result
+	return messages
 }
 
+// Deprecated: use ReadHistoryPage for stable pagination across live inserts.
 func (m *Messenger) GetMessagesDesc(peerID string, limit, offset int) []ChatMessage {
-	dataList, err := m.store.GetMessagesDesc(peerID, limit, offset)
+	messages, err := m.ReadMessagesDesc(peerID, limit, offset)
 	if err != nil {
-		return nil
+		log.Printf("read history page: %v", err)
 	}
-	result := make([]ChatMessage, 0, len(dataList))
-	for _, data := range dataList {
-		var msg ChatMessage
-		if err := json.Unmarshal(data, &msg); err != nil {
-			continue
-		}
-		m.restoreDownloadedFilePaths(&msg)
-		result = append(result, msg)
-	}
-	return result
+	return messages
 }
 
 // Download paths belong to this device, so resolve them from file_downloads

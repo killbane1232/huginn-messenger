@@ -418,13 +418,7 @@ func messenger_get_messages(handle C.long, peerID *C.char) *C.char {
 	if inst == nil {
 		return errorJSON("invalid handle")
 	}
-	messages := inst.m.GetMessages(C.GoString(peerID))
-	if messages == nil {
-		return C.CString("[]")
-	}
-	// Sort by timestamp
-	data, _ := json.Marshal(messages)
-	return C.CString(string(data))
+	return historyJSON(inst.m.ReadMessages(C.GoString(peerID)))
 }
 
 //export messenger_get_messages_paginated
@@ -433,12 +427,7 @@ func messenger_get_messages_paginated(handle C.long, peerID *C.char, limit, offs
 	if inst == nil {
 		return errorJSON("invalid handle")
 	}
-	messages := inst.m.GetMessagesDesc(C.GoString(peerID), int(limit), int(offset))
-	if messages == nil {
-		return C.CString("[]")
-	}
-	data, _ := json.Marshal(messages)
-	return C.CString(string(data))
+	return historyJSON(inst.m.ReadMessagesDesc(C.GoString(peerID), int(limit), int(offset)))
 }
 
 // Success means the message was committed locally, including a failed send

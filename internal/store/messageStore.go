@@ -97,7 +97,7 @@ func (s *SQLiteStore) GetMessages(peerID string) ([][]byte, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	rows, err := s.db.Query(messageHistorySelect+`
-		ORDER BY created_at ASC`,
+		ORDER BY created_at ASC, message_uid ASC`,
 		messageHistoryArgs(peerID)...)
 	if err != nil {
 		return nil, err
@@ -119,7 +119,7 @@ func (s *SQLiteStore) GetMessagesDesc(peerID string, limit, offset int) ([][]byt
 	defer s.mu.Unlock()
 	args := append(messageHistoryArgs(peerID), limit, offset)
 	rows, err := s.db.Query(messageHistorySelect+`
-		ORDER BY created_at DESC
+		ORDER BY created_at DESC, message_uid DESC
 		LIMIT ? OFFSET ?`,
 		args...)
 	if err != nil {
