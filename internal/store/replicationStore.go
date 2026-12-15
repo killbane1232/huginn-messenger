@@ -2,10 +2,12 @@ package store
 
 import (
 	"database/sql"
+	"encoding/json"
 	"fmt"
 	"time"
 
 	"github.com/killbane1232/huginn-messenger/internal/config"
+	"github.com/killbane1232/huginn-messenger/internal/crypto"
 )
 
 type ReplicatedMessage struct {
@@ -188,6 +190,17 @@ func (s *SQLiteStore) ImportProfile(snapshot ReplicationSnapshot, keys string, c
 		return err
 	}
 	defer tx.Rollback()
+	var current string
+	if err := tx.QueryRow("SELECT value FROM config_values WHERE name=?", ConfigCryptoKeys).Scan(&current); err != nil {
+		return fmt.Errorf("read previous profile: %w", err)
+	}
+	var oldKeys, newKeys crypto.KeyFile
+	if json.Unmarshal([]byte(current), &oldKeys) != nil || json.Unmarshal([]byte(keys), &newKeys) != nil || oldKeys.SignPublic == "" || newKeys.SignPublic == "" {
+		return fmt.Errorf("invalid profile keys")
+	}
+	if err = switchProfile(tx, oldKeys.SignPublic, newKeys.SignPublic); err != nil {
+		return fmt.Errorf("switch account: %w", err)
+	}
 	if snapshot.Version == 1 {
 		if err := importSnapshot(tx, snapshot); err != nil {
 			return fmt.Errorf("import profile snapshot: %w", err)
@@ -199,7 +212,13 @@ func (s *SQLiteStore) ImportProfile(snapshot ReplicationSnapshot, keys string, c
 	if err := saveAppConfig(tx, cfg); err != nil {
 		return fmt.Errorf("save profile config: %w", err)
 	}
-	return tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	if s.botOwner != "" {
+		s.botOwner = newKeys.SignPublic
+	}
+	return nil
 }
 
 func importSnapshot(tx *sql.Tx, snapshot ReplicationSnapshot) error {

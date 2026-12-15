@@ -134,6 +134,8 @@ func (m *Messenger) ApplyReloginSignature(signature string) error {
 	}
 	// Never expose a new identity before the history, keys and settings
 	// have all committed. A failed transfer keeps the old local account.
+	switching := !ed25519.PublicKey(signPublic).Equal(m.account().signPublic)
+	m.downloadMu.Lock()
 	m.configMu.Lock()
 	cfg := copyConfig(m.appConfig)
 	cfg.Username = peer.Login
@@ -143,6 +145,7 @@ func (m *Messenger) ApplyReloginSignature(signature string) error {
 	}
 	if err != nil {
 		m.configMu.Unlock()
+		m.downloadMu.Unlock()
 		return fmt.Errorf("import relogin profile: %w", err)
 	}
 	m.appConfig = cfg
@@ -159,6 +162,20 @@ func (m *Messenger) ApplyReloginSignature(signature string) error {
 	m.stateSyncMu.Unlock()
 
 	m.configMu.Unlock()
+	if switching {
+		for _, download := range m.downloadContexts {
+			download.cancel()
+		}
+		clear(m.downloadContexts)
+		m.pendingMu.Lock()
+		clear(m.pendingFileDownloads)
+		m.pendingMu.Unlock()
+		m.mu.Lock()
+		clear(m.peersMap)
+		m.peers = nil
+		m.mu.Unlock()
+	}
+	m.downloadMu.Unlock()
 	m.reloadReplicatedPeers()
 	if result.snapshot.Version == reloginSnapshotVersion {
 		m.queueFileDownloads(result.snapshot.Messages, peerID, peerUsername)

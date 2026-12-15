@@ -85,6 +85,9 @@ func (s *SQLiteStore) ListFailedChunks(recipientID string) ([]FailedChunk, error
 func (s *SQLiteStore) DeleteExpiredFailedChunks(now int64) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if _, err := s.db.Exec(`DELETE FROM inactive_failed_chunks WHERE created_at + ttl_seconds <= ?`, now); err != nil {
+		return err
+	}
 	_, err := s.db.Exec(`DELETE FROM failed_chunks WHERE created_at + ttl_seconds <= ?`, now)
 	return err
 }
