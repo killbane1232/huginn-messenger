@@ -9,10 +9,11 @@ import (
 const Path = "/huginn/v1"
 
 type ChatMessage struct {
-	From      string    `json:"from"`
-	Text      string    `json:"text"`
-	Timestamp time.Time `json:"timestamp,omitempty"`
-	MsgID     string    `json:"msg_id,omitempty"`
+	RecipientKey string    `json:"recipient_key,omitempty"`
+	From         string    `json:"from"`
+	Text         string    `json:"text"`
+	Timestamp    time.Time `json:"timestamp,omitempty"`
+	MsgID        string    `json:"msg_id,omitempty"`
 }
 
 type ChunkStoreRequest struct {
@@ -59,9 +60,12 @@ type ReloginChunk struct {
 	Data       []byte `json:"data"`
 }
 
-type StateSyncRequest struct{}
+type StateSyncRequest struct {
+	RequestID string `json:"request_id,omitempty"`
+}
 
 type StateSyncManifest struct {
+	RequestID  string `json:"request_id,omitempty"`
 	TransferID string `json:"transfer_id,omitempty"`
 	Checkpoint int64  `json:"checkpoint,omitempty"`
 	ChunkCount int    `json:"chunk_count,omitempty"`

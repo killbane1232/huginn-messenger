@@ -53,6 +53,8 @@ func (m *Messenger) buildReloginReplica() ([]byte, string, error) {
 		if err := json.Unmarshal(snapshot.Messages[i].Data, &message); err != nil {
 			return nil, "", fmt.Errorf("decode message %s: %w", snapshot.Messages[i].MessageUID, err)
 		}
+		message.DeliveryStatus, message.DeliveryUpdatedAt = "", 0
+		message.TTLSeconds = 0
 		message.Files = withoutLocalFilePaths(message.Files)
 		for fileIndex := range message.Files {
 			message.Files[fileIndex].SourcePeerID = m.ID
@@ -274,11 +276,12 @@ func (m *Messenger) queueAttachment(file FileMeta, senderID, preferred string) {
 	if m.pendingFileDownloads == nil {
 		m.pendingFileDownloads = make(map[string]*pendingFileDownload)
 	}
-	m.pendingFileDownloads[file.FileID] = &pendingFileDownload{fileMeta: file, senderID: senderID, preferredPeerID: preferred}
+	pd := &pendingFileDownload{fileMeta: file, senderID: senderID, preferredPeerID: preferred}
+	m.pendingFileDownloads[file.FileID] = pd
 	m.pendingMu.Unlock()
 	// A full queue is safe: the periodic worker picks up pending entries.
 	if m.async != nil {
-		m.async.trySubmit(func() { m.processReceivedFileFromPeer(file, senderID, preferred) })
+		m.async.trySubmit(func() { m.processQueuedFile(pd) })
 	}
 }
 

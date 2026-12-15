@@ -1,6 +1,7 @@
 package messenger
 
 import (
+	"encoding/json"
 	"log"
 	"time"
 
@@ -56,6 +57,8 @@ func (m *Messenger) distributeChunksForRecipient(recipient string, chunks []stor
 	for fileID, parts := range byFile {
 		if !m.registerChunkLocation(fileID, m.ID, parts) {
 			log.Printf("local chunk registration for %s remains queued", fileID)
+		} else if !parts[0].Persist {
+			m.recordPlacement(parts, false)
 		}
 	}
 	var peers []muninn.Peer
@@ -106,11 +109,7 @@ func (m *Messenger) distributeChunksForRecipient(recipient string, chunks []stor
 					log.Printf("chunk batch %s awaits storage confirmation: %v", fileID, err)
 					continue
 				}
-				for _, c := range pending {
-					if err := m.store.MarkChunkPlaced(c.FileID, c.ChunkIndex); err != nil {
-						log.Printf("record stored chunk: %v", err)
-					}
-				}
+				m.recordPlacement(pending, true)
 			}
 		}
 	}
@@ -141,4 +140,24 @@ func (m *Messenger) registerChunkLocation(fileID, peerID string, chunks []store.
 		return true
 	}
 	return m.muninnClient.RegisterChunks(m.ctx, fileID, missing) == nil
+}
+
+func (m *Messenger) recordPlacement(parts []store.PendingChunk, placed bool) {
+	data, err := m.store.RecordPlacement(parts, placed)
+	if err != nil {
+		log.Printf("record placement: %v", err)
+		return
+	}
+	m.publishPlacement(data)
+}
+
+func (m *Messenger) publishPlacement(data []byte) {
+	if len(data) == 0 {
+		return
+	}
+	var msg ChatMessage
+	if json.Unmarshal(data, &msg) == nil {
+		msg.IsEdit = true
+		m.publishOutgoing(msg)
+	}
 }

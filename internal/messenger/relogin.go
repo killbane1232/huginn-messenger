@@ -4,6 +4,7 @@ import (
 	"crypto/ed25519"
 	"crypto/rand"
 	"encoding/base64"
+	"encoding/json"
 	"fmt"
 	"log"
 	"strings"
@@ -57,7 +58,7 @@ func (m *Messenger) ApplyReloginSignature(signature string) error {
 	if err != nil {
 		return fmt.Errorf("decode peer sign key: %w", err)
 	}
-	if !crypto.Verify(ed25519.PublicKey(peerSignKey), challenge, sig) {
+	if len(peerSignKey) != ed25519.PublicKeySize || !crypto.Verify(ed25519.PublicKey(peerSignKey), challenge, sig) {
 		return fmt.Errorf("invalid signature: not authorized")
 	}
 
@@ -109,6 +110,16 @@ func (m *Messenger) ApplyReloginSignature(signature string) error {
 	if crypto.EncodeKey(signPublic) != peer.SignatureKey {
 		return fmt.Errorf("relogin: signing key does not match the selected account")
 	}
+	if peer.Login == "" || peer.IsFake || (peer.EncryptionKey != "" && crypto.EncodeKey(encPublic) != peer.EncryptionKey) {
+		return fmt.Errorf("relogin: invalid account identity")
+	}
+	for _, record := range result.snapshot.Messages {
+		var msg ChatMessage
+		if record.MessageUID == "" || record.ChatID == "" || json.Unmarshal(record.Data, &msg) != nil ||
+			msg.MsgID != record.MessageUID || (msg.ChatID != "" && msg.ChatID != record.ChatID) {
+			return fmt.Errorf("relogin: invalid message in snapshot")
+		}
+	}
 	// Muninn binds an RNS destination to one account. Retire our previous
 	// registration before changing keys, including the cached failover copy.
 	m.registeredMu.Lock()
@@ -121,16 +132,28 @@ func (m *Messenger) ApplyReloginSignature(signature string) error {
 		m.setRNSConnected(false)
 		defer m.wakeRNS()
 	}
-	if result.snapshot.Version == reloginSnapshotVersion {
-		if err := m.store.ImportReplicationSnapshot(result.snapshot); err != nil {
-			return fmt.Errorf("import relogin snapshot: %w", err)
-		}
-	}
-	if err := m.store.SaveKeysJSON(result.keysData); err != nil {
-		return fmt.Errorf("save keys: %w", err)
-	}
-	peerUsername := peer.Login
+	// Never expose a new identity before the history, keys and settings
+	// have all committed. A failed transfer keeps the old local account.
+	m.profileMu.Lock()
+	defer m.profileMu.Unlock()
+	switching := !ed25519.PublicKey(signPublic).Equal(m.account().signPublic)
+	m.downloadMu.Lock()
+	m.configMu.Lock()
+	cfg := copyConfig(m.appConfig)
+	cfg.Username = peer.Login
+	cfg, err = m.validatedConfig(cfg)
 	m.stateSyncMu.Lock()
+	if err == nil {
+		err = m.store.ImportProfile(result.snapshot, result.keysData, cfg)
+	}
+	if err != nil {
+		m.stateSyncMu.Unlock()
+		m.configMu.Unlock()
+		m.downloadMu.Unlock()
+		return fmt.Errorf("import relogin profile: %w", err)
+	}
+	m.appConfig = cfg
+	peerUsername := peer.Login
 	m.identityMu.Lock()
 	m.signPublic, m.signPrivate, m.encPrivate, m.encPublic = signPublic, signPrivate, encPrivate, encPublic
 	m.Key, m.Username = peer.Key(), peerUsername
@@ -141,22 +164,27 @@ func (m *Messenger) ApplyReloginSignature(signature string) error {
 	clear(m.stateSyncOutgoing)
 	m.stateSyncMu.Unlock()
 
-	cfg := m.Config()
-	cfg.Username = peerUsername
-	cfg.PeerID = m.ID
-	if err := m.SaveConfig(cfg); err != nil {
-		return fmt.Errorf("save config: %w", err)
+	m.configMu.Unlock()
+	if switching {
+		for _, download := range m.downloadContexts {
+			download.cancel()
+		}
+		clear(m.downloadContexts)
+		m.pendingMu.Lock()
+		clear(m.pendingFileDownloads)
+		m.pendingMu.Unlock()
+		m.mu.Lock()
+		clear(m.peersMap)
+		m.peers = nil
+		m.mu.Unlock()
 	}
-
+	m.downloadMu.Unlock()
 	m.reloadReplicatedPeers()
-	if result.snapshot.Version == reloginSnapshotVersion {
-		m.queueFileDownloads(result.snapshot.Messages, peerID, peerUsername)
-	}
+	m.resumeFileDownloads()
 	return nil
 }
 
 func (m *Messenger) handleReloginRequest(peerID string, req protocol.ReloginRequest) {
-	account := m.account()
 	parts := strings.SplitN(req.Signature, ":", 2)
 	log.Printf("relogin: handle")
 	if len(parts) != 2 {
@@ -174,17 +202,21 @@ func (m *Messenger) handleReloginRequest(peerID string, req protocol.ReloginRequ
 	if err != nil {
 		return
 	}
-	if !crypto.Verify(account.signPublic, challenge, sig) {
+	// A concurrent local profile switch must not substitute a different
+	// account between checking the signature and building the snapshot.
+	m.profileMu.RLock()
+	if !crypto.Verify(m.account().signPublic, challenge, sig) {
+		m.profileMu.RUnlock()
 		log.Printf("relogin: invalid signature from %s", peerID)
 		return
 	}
 	keysData, err := m.store.GetKeysJSON()
-	if err != nil {
-		log.Printf("relogin: read keys from db: %v", err)
-		_ = m.transport.SendReloginResponse(peerID, protocol.ReloginResponse{Error: "read source keys"})
-		return
+	var replica []byte
+	var replicaHash string
+	if err == nil {
+		replica, replicaHash, err = m.buildReloginReplica()
 	}
-	replica, replicaHash, err := m.buildReloginReplica()
+	m.profileMu.RUnlock()
 	if err != nil {
 		log.Printf("relogin: build replication snapshot: %v", err)
 		_ = m.transport.SendReloginResponse(peerID, protocol.ReloginResponse{Error: "build replication snapshot"})

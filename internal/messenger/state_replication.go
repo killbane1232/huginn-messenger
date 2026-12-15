@@ -23,6 +23,13 @@ const (
 	stateSyncMaxDecodedSize = 256 * 1024 * 1024
 )
 
+type syncRequest struct {
+	id       string
+	progress time.Time
+}
+
+const syncProgressTimeout = 45 * time.Second
+
 type stateSyncIncomingTransfer struct {
 	transferID   string
 	checkpoint   int64
@@ -82,6 +89,10 @@ func (m *Messenger) refreshReplicaConnections() {
 		seen[peer.ID] = struct{}{}
 
 		m.stateSyncMu.Lock()
+		if m.account().Key != account.Key {
+			m.stateSyncMu.Unlock()
+			return
+		}
 		m.replicaPeers[peer.ID] = true
 		m.stateSyncMu.Unlock()
 
@@ -96,6 +107,10 @@ func (m *Messenger) refreshReplicaConnections() {
 }
 
 func (m *Messenger) isAuthorizedReplicaPeer(peerID string) bool {
+	return m.verifyReplicaPeer(peerID, true)
+}
+
+func (m *Messenger) verifyReplicaPeer(peerID string, allowCache bool) bool {
 	account := m.account()
 	if peerID == "" || peerID == m.ID {
 		return false
@@ -103,24 +118,22 @@ func (m *Messenger) isAuthorizedReplicaPeer(peerID string) bool {
 	m.stateSyncMu.Lock()
 	authorized := m.replicaPeers[peerID]
 	m.stateSyncMu.Unlock()
-	if authorized {
+	if allowCache && authorized {
 		return true
 	}
 
 	peer, err := m.muninnClient.Get(m.ctx, peerID)
-	if err != nil || peer == nil {
-		return false
-	}
-	if peer.ID != peerID || peer.IsFake || peer.Key() != account.Key || peer.TTLSeconds <= 0 {
-		return false
-	}
-	if !peer.LastSeen.Add(time.Duration(peer.TTLSeconds) * time.Second).After(time.Now()) {
-		return false
-	}
-
 	m.stateSyncMu.Lock()
+	defer m.stateSyncMu.Unlock()
+	if m.account().Key != account.Key {
+		return false
+	}
+	if err != nil || peer == nil || peer.ID != peerID || peer.IsFake || peer.Key() != account.Key ||
+		peer.TTLSeconds <= 0 || !peer.LastSeen.Add(time.Duration(peer.TTLSeconds)*time.Second).After(time.Now()) {
+		delete(m.replicaPeers, peerID)
+		return false
+	}
 	m.replicaPeers[peerID] = true
-	m.stateSyncMu.Unlock()
 	return true
 }
 
@@ -129,20 +142,35 @@ func (m *Messenger) handlePeerConnected(peerID string) {
 		return
 	}
 
-	m.stateSyncMu.Lock()
-	if m.stateSyncRequested[peerID] {
-		m.stateSyncMu.Unlock()
+	req, ok := m.beginSyncRequest(peerID, time.Now())
+	if !ok {
 		return
 	}
-	m.stateSyncRequested[peerID] = true
-	m.stateSyncMu.Unlock()
-
-	if err := m.transport.SendStateSyncRequest(peerID, protocol.StateSyncRequest{}); err != nil {
+	if err := m.transport.SendStateSyncRequest(peerID, req); err != nil {
 		m.stateSyncMu.Lock()
-		delete(m.stateSyncRequested, peerID)
+		if m.stateSyncRequested[peerID].id == req.RequestID {
+			delete(m.stateSyncRequested, peerID)
+		}
 		m.stateSyncMu.Unlock()
 		log.Printf("state sync: request messages from %s: %v", peerID, err)
 	}
+}
+
+// Periodic discovery retries a lost manifest or stalled transfer without
+// tearing down a healthy RNS link. Never race an import already in progress.
+func (m *Messenger) beginSyncRequest(peerID string, now time.Time) (protocol.StateSyncRequest, bool) {
+	m.stateSyncMu.Lock()
+	defer m.stateSyncMu.Unlock()
+	if transfer := m.stateSyncIncoming[peerID]; transfer != nil && transfer.processing {
+		return protocol.StateSyncRequest{}, false
+	}
+	if req, ok := m.stateSyncRequested[peerID]; ok && now.Sub(req.progress) < syncProgressTimeout {
+		return protocol.StateSyncRequest{}, false
+	}
+	delete(m.stateSyncIncoming, peerID)
+	req := syncRequest{id: uuid.NewString(), progress: now}
+	m.stateSyncRequested[peerID] = req
+	return protocol.StateSyncRequest{RequestID: req.id}, true
 }
 
 func (m *Messenger) handlePeerDisconnected(peerID string) {
@@ -150,24 +178,28 @@ func (m *Messenger) handlePeerDisconnected(peerID string) {
 		return
 	}
 	m.stateSyncMu.Lock()
+	delete(m.replicaPeers, peerID)
 	delete(m.stateSyncRequested, peerID)
 	delete(m.stateSyncIncoming, peerID)
 	delete(m.stateSyncOutgoing, peerID)
 	m.stateSyncMu.Unlock()
 }
 
-func (m *Messenger) handleStateSyncRequest(peerID string, _ protocol.StateSyncRequest) {
-	if !m.isAuthorizedReplicaPeer(peerID) {
+func (m *Messenger) handleStateSyncRequest(peerID string, req protocol.StateSyncRequest) {
+	m.profileMu.RLock()
+	defer m.profileMu.RUnlock()
+	// A connected destination may have switched accounts since discovery.
+	if !m.verifyReplicaPeer(peerID, false) {
 		log.Printf("state sync: rejected request from non-equivalent peer %s", peerID)
 		return
 	}
-	if err := m.sendStateSync(peerID); err != nil {
+	if err := m.sendStateSync(peerID, req.RequestID); err != nil {
 		log.Printf("state sync: send messages to %s: %v", peerID, err)
-		_ = m.transport.SendStateSyncManifest(peerID, protocol.StateSyncManifest{Error: "build or send state sync"})
+		_ = m.transport.SendStateSyncManifest(peerID, protocol.StateSyncManifest{RequestID: req.RequestID, Error: "build or send state sync"})
 	}
 }
 
-func (m *Messenger) sendStateSync(peerID string) error {
+func (m *Messenger) sendStateSync(peerID, requestID string) error {
 	since, err := m.store.GetLastStateCheck(peerID)
 	if err != nil {
 		return err
@@ -211,6 +243,7 @@ func (m *Messenger) sendStateSync(peerID string) error {
 	}()
 
 	if err := m.transport.SendStateSyncManifest(peerID, protocol.StateSyncManifest{
+		RequestID:  requestID,
 		TransferID: transferID,
 		Checkpoint: delta.Checkpoint,
 		ChunkCount: chunkCount,
@@ -240,6 +273,8 @@ func (m *Messenger) sanitizeStateSyncMessages(messages []store.ReplicatedMessage
 		if err := json.Unmarshal(messages[index].Data, &message); err != nil {
 			return fmt.Errorf("decode state sync message %s: %w", messages[index].MessageUID, err)
 		}
+		message.DeliveryStatus, message.DeliveryUpdatedAt = "", 0
+		message.TTLSeconds = 0
 		message.Files = withoutLocalFilePaths(message.Files)
 		for fileIndex := range message.Files {
 			message.Files[fileIndex].SourcePeerID = m.ID
@@ -295,8 +330,10 @@ func decodeStateSyncDelta(compressed []byte) (store.MessageReplicationDelta, err
 
 func (m *Messenger) handleStateSyncManifest(peerID string, manifest protocol.StateSyncManifest) {
 	m.stateSyncMu.Lock()
-	requested := m.stateSyncRequested[peerID]
-	if !requested {
+	req, requested := m.stateSyncRequested[peerID]
+	// Older peers omit RequestID. Once the first manifest is accepted,
+	// duplicates and late transfers cannot replace it.
+	if !requested || (manifest.RequestID != "" && manifest.RequestID != req.id) || m.stateSyncIncoming[peerID] != nil {
 		m.stateSyncMu.Unlock()
 		return
 	}
@@ -315,6 +352,8 @@ func (m *Messenger) handleStateSyncManifest(peerID string, manifest protocol.Sta
 		log.Printf("state sync: invalid manifest from %s", peerID)
 		return
 	}
+	req.progress = time.Now()
+	m.stateSyncRequested[peerID] = req
 	m.stateSyncIncoming[peerID] = &stateSyncIncomingTransfer{
 		transferID:   manifest.TransferID,
 		checkpoint:   manifest.Checkpoint,
@@ -345,6 +384,9 @@ func (m *Messenger) handleStateSyncChunk(peerID string, chunk protocol.StateSync
 	if transfer.chunks[chunk.Index] == nil {
 		transfer.chunks[chunk.Index] = append([]byte(nil), chunk.Data...)
 		transfer.received++
+		req := m.stateSyncRequested[peerID]
+		req.progress = time.Now()
+		m.stateSyncRequested[peerID] = req
 	}
 	if transfer.received != len(transfer.chunks) {
 		m.stateSyncMu.Unlock()
@@ -382,12 +424,23 @@ func (m *Messenger) finishStateSyncImport(peerID string, transfer *stateSyncInco
 		m.failStateSyncImport(peerID, transfer, fmt.Errorf("state sync checkpoint mismatch"))
 		return
 	}
+	m.profileMu.RLock()
+	defer m.profileMu.RUnlock()
+	m.stateSyncMu.Lock()
+	if m.stateSyncIncoming[peerID] != transfer || m.account().Key != account.Key {
+		m.stateSyncMu.Unlock()
+		return
+	}
 	inserted, err := m.store.ImportStateSyncDelta(delta)
+	m.stateSyncMu.Unlock()
 	if err != nil {
 		m.failStateSyncImport(peerID, transfer, err)
 		return
 	}
-	if len(delta.PeerNames) > 0 {
+	if len(delta.Groups) > 0 {
+		m.wakeRNS()
+	}
+	if len(delta.PeerNames) > 0 || len(delta.Groups) > 0 {
 		m.publishPeers()
 	}
 	if len(inserted) > 0 {
@@ -437,28 +490,25 @@ func (m *Messenger) clearIncomingStateSync(peerID string, transfer *stateSyncInc
 
 func (m *Messenger) handleStateSyncAck(peerID string, ack protocol.StateSyncAck) {
 	m.stateSyncMu.Lock()
+	defer m.stateSyncMu.Unlock()
 	transfer := m.stateSyncOutgoing[peerID]
 	if transfer == nil || transfer.transferID != ack.TransferID || transfer.checkpoint != ack.Checkpoint {
-		m.stateSyncMu.Unlock()
+
 		return
 	}
 	if ack.Error != "" {
 		delete(m.stateSyncOutgoing, peerID)
-		m.stateSyncMu.Unlock()
+
 		log.Printf("state sync: peer %s rejected transfer: %s", peerID, ack.Error)
 		return
 	}
-	m.stateSyncMu.Unlock()
 
 	checkedAt := time.UnixMicro(ack.Checkpoint).UTC()
 	if err := m.store.SetLastStateCheck(peerID, checkedAt); err != nil {
 		log.Printf("state sync: persist checkpoint for %s: %v", peerID, err)
 		return
 	}
-	m.stateSyncMu.Lock()
-	if m.stateSyncOutgoing[peerID] == transfer {
-		delete(m.stateSyncOutgoing, peerID)
-	}
-	m.stateSyncMu.Unlock()
+	delete(m.stateSyncOutgoing, peerID)
+
 	log.Printf("state sync: peer %s acknowledged checkpoint %s", peerID, checkedAt.Format(time.RFC3339Nano))
 }

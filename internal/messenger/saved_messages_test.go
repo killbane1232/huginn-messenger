@@ -237,3 +237,16 @@ func TestSavedMessageAttachmentFailureIsAtomic(t *testing.T) {
 	}
 	assertNoSavedDelivery(t, m)
 }
+
+func TestHistoryExportRechecksReplicaAfterRemoteSwitch(t *testing.T) {
+	srv := rnstest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(muninn.Peer{ID: "reused", Login: "receiver", SignatureKey: "other", LastSeen: time.Now(), TTLSeconds: 120})
+	}))
+	defer srv.Close()
+	m := savedTestMessenger(t, srv.URL)
+	m.replicaPeers["reused"] = true
+	m.handleStateSyncRequest("reused", protocol.StateSyncRequest{RequestID: "after-change"})
+	if m.replicaPeers["reused"] {
+		t.Fatal("retained previous account binding")
+	}
+}

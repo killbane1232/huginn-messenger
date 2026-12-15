@@ -1,6 +1,7 @@
 package crypto
 
 import (
+	"bytes"
 	"crypto/aes"
 	"crypto/cipher"
 	"crypto/ed25519"
@@ -42,7 +43,24 @@ func ParseKeyFile(data []byte) (ed25519.PublicKey, ed25519.PrivateKey, []byte, [
 	if err != nil {
 		return nil, nil, nil, nil, err
 	}
+	if err := ValidateKeyPairs(signPub, signPriv, encPriv, encPub); err != nil {
+		return nil, nil, nil, nil, err
+	}
 	return ed25519.PublicKey(signPub), ed25519.PrivateKey(signPriv), encPriv, encPub, nil
+}
+
+// ValidateKeyPairs rejects partial imports and mismatched account or group keys.
+func ValidateKeyPairs(signPub, signPriv, encPriv, encPub []byte) error {
+	if len(signPub) != ed25519.PublicKeySize || len(signPriv) != ed25519.PrivateKeySize ||
+		!bytes.Equal(ed25519.NewKeyFromSeed(signPriv[:ed25519.SeedSize]), signPriv) ||
+		!bytes.Equal(signPriv[ed25519.SeedSize:], signPub) {
+		return errors.New("invalid signing key pair")
+	}
+	pub, err := curve25519.X25519(encPriv, curve25519.Basepoint)
+	if err != nil || !bytes.Equal(pub, encPub) {
+		return errors.New("invalid encryption key pair")
+	}
+	return nil
 }
 
 func FormatKeyFile(signPub ed25519.PublicKey, signPriv ed25519.PrivateKey, encPriv, encPub []byte) ([]byte, error) {

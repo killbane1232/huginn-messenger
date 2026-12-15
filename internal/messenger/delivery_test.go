@@ -216,7 +216,7 @@ func TestDeliveryCursorMustRetryTemporarilyUnknownSender(t *testing.T) {
 		if err := m.store.StoreChunk("old-message", i, data, 604800); err != nil {
 			t.Fatal(err)
 		}
-		records = append(records, muninn.ChunkRecord{FileID: "old-message", ChunkIndex: i, SenderID: sender.Key(), RecipientID: m.Key, PeerID: m.ID, Hash: chunk.RegisteredHash(data), CreatedAt: 100, UpdatedAt: 100, TTL: 604800})
+		records = append(records, muninn.ChunkRecord{FileID: "old-message", ChunkIndex: i, SenderID: sender.Login, RecipientID: m.Key, PeerID: m.ID, Hash: chunk.RegisteredHash(data), CreatedAt: 100, UpdatedAt: 100, TTL: 604800})
 	}
 
 	records = append(records, muninn.ChunkRecord{FileID: "already-received", CreatedAt: 200, UpdatedAt: 300})
@@ -224,7 +224,7 @@ func TestDeliveryCursorMustRetryTemporarilyUnknownSender(t *testing.T) {
 		t.Fatal(err)
 	}
 	m.checkRecipientMessages(m.Key)
-	if got := m.store.GetLastChunkCheck(m.Key); got != 300 {
+	if got, err := m.store.GetLastChunkCheck(m.Key); err != nil || got != 300 {
 		t.Fatalf("cursor=%d", got)
 	}
 	failed, _ := m.store.ListFailedChunks(m.Key)
@@ -236,7 +236,8 @@ func TestDeliveryCursorMustRetryTemporarilyUnknownSender(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	m.peersMap[sender.Key()] = sender
+	// Legacy sender IDs have no embedded signing key and still require a lookup.
+	m.peersMap[sender.Login] = sender
 	m.checkRecipientMessages(m.Key)
 	present, _ := m.store.FindMessageById("old-message")
 	if !present {
@@ -369,5 +370,23 @@ func TestFileAndMessageTTLsAcrossOldAndNewPeers(t *testing.T) {
 	}
 	if files != 2 || messages == 0 {
 		t.Fatal("incomplete test payload")
+	}
+}
+
+func TestInboxCursorDoesNotAdvanceOnStorageFailure(t *testing.T) {
+	m := newDeliveryTestMessenger(t, "")
+	for _, cursor := range []int64{30, 12} {
+		if err := m.store.SetLastChunkCheck(m.Key, cursor); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got, err := m.store.GetLastChunkCheck(m.Key); err != nil || got != 30 {
+		t.Fatal("cursor regressed", got, err)
+	}
+	if err := m.store.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if m.checkRecipientMessages(m.Key) {
+		t.Fatal("database failure reported as a successful scan")
 	}
 }

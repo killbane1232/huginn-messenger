@@ -2,8 +2,12 @@ package store
 
 import (
 	"database/sql"
+	"encoding/json"
 	"fmt"
 	"time"
+
+	"github.com/killbane1232/huginn-messenger/internal/config"
+	"github.com/killbane1232/huginn-messenger/internal/crypto"
 )
 
 type ReplicatedMessage struct {
@@ -57,7 +61,7 @@ func (s *SQLiteStore) ExportReplicationSnapshot() (ReplicationSnapshot, error) {
 	if snapshot.PeerNames, err = readPeerNames(tx, 0, 1<<63-1); err != nil {
 		return ReplicationSnapshot{}, err
 	}
-	if snapshot.Groups, err = readReplicatedGroups(tx); err != nil {
+	if snapshot.Groups, err = readReplicatedGroups(tx, 0, 1<<63-1); err != nil {
 		return ReplicationSnapshot{}, err
 	}
 	if err := tx.Commit(); err != nil {
@@ -122,11 +126,11 @@ func readReplicatedPeers(tx *sql.Tx) ([]ReplicatedPeer, error) {
 	return result, rows.Err()
 }
 
-func readReplicatedGroups(tx *sql.Tx) ([]GroupChat, error) {
+func readReplicatedGroups(tx peerNameQuerier, since, until int64) ([]GroupChat, error) {
 	rows, err := tx.Query(`
 		SELECT uid, name, enc_private, enc_public, sign_private, sign_public, created_at
-		FROM group_chats
-		ORDER BY created_at, uid`)
+		FROM group_chats WHERE state_updated_at>=? AND state_updated_at<=?
+		ORDER BY created_at, uid`, since, until)
 	if err != nil {
 		return nil, fmt.Errorf("read replicated groups: %w", err)
 	}
@@ -146,7 +150,9 @@ func readReplicatedGroups(tx *sql.Tx) ([]GroupChat, error) {
 		); err != nil {
 			return nil, fmt.Errorf("scan replicated group: %w", err)
 		}
-		result = append(result, group)
+		if usableGroup(group) {
+			result = append(result, group)
+		}
 	}
 	return result, rows.Err()
 }
@@ -164,6 +170,60 @@ func (s *SQLiteStore) ImportReplicationSnapshot(snapshot ReplicationSnapshot) er
 		return fmt.Errorf("begin replication import: %w", err)
 	}
 	defer tx.Rollback()
+	if err := importSnapshot(tx, snapshot); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// ImportProfile commits the local account and its history as one unit. An
+// older peer can supply keys without a snapshot (version zero).
+func (s *SQLiteStore) ImportProfile(snapshot ReplicationSnapshot, keys string, cfg *config.Config) error {
+	if keys == "" || cfg == nil || cfg.Username == "" || cfg.PeerID == "" {
+		return fmt.Errorf("incomplete account profile")
+	}
+	if snapshot.Version != 0 && snapshot.Version != 1 {
+		return fmt.Errorf("unsupported replication snapshot version %d", snapshot.Version)
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	var current string
+	if err := tx.QueryRow("SELECT value FROM config_values WHERE name=?", ConfigCryptoKeys).Scan(&current); err != nil {
+		return fmt.Errorf("read previous profile: %w", err)
+	}
+	var oldKeys, newKeys crypto.KeyFile
+	if json.Unmarshal([]byte(current), &oldKeys) != nil || json.Unmarshal([]byte(keys), &newKeys) != nil || oldKeys.SignPublic == "" || newKeys.SignPublic == "" {
+		return fmt.Errorf("invalid profile keys")
+	}
+	if err = switchProfile(tx, oldKeys.SignPublic, newKeys.SignPublic); err != nil {
+		return fmt.Errorf("switch account: %w", err)
+	}
+	if snapshot.Version == 1 {
+		if err := importSnapshot(tx, snapshot); err != nil {
+			return fmt.Errorf("import profile snapshot: %w", err)
+		}
+	}
+	if _, err := tx.Exec(setConfigSQL, ConfigCryptoKeys, keys); err != nil {
+		return fmt.Errorf("save profile keys: %w", err)
+	}
+	if err := saveAppConfig(tx, cfg); err != nil {
+		return fmt.Errorf("save profile config: %w", err)
+	}
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	if s.botOwner != "" {
+		s.botOwner = newKeys.SignPublic
+	}
+	return nil
+}
+
+func importSnapshot(tx *sql.Tx, snapshot ReplicationSnapshot) error {
 	importedAt := time.Now().UTC().UnixMicro()
 
 	if err := importPeerNames(tx, snapshot.PeerNames, importedAt); err != nil {
@@ -197,30 +257,9 @@ func (s *SQLiteStore) ImportReplicationSnapshot(snapshot ReplicationSnapshot) er
 	}
 
 	for _, group := range snapshot.Groups {
-		if _, err := tx.Exec(`
-			INSERT INTO group_chats (uid, name, enc_private, enc_public, sign_private, sign_public, created_at)
-			VALUES (?, ?, ?, ?, ?, ?, ?)
-			ON CONFLICT(uid) DO UPDATE SET
-				name = excluded.name,
-				enc_private = excluded.enc_private,
-				enc_public = excluded.enc_public,
-				sign_private = excluded.sign_private,
-				sign_public = excluded.sign_public,
-				created_at = excluded.created_at`,
-			group.UID,
-			group.Name,
-			group.EncPrivate,
-			group.EncPublic,
-			group.SignPrivate,
-			group.SignPublic,
-			group.CreatedAt,
-		); err != nil {
-			return fmt.Errorf("import group %s: %w", group.UID, err)
+		if err := mergeGroup(tx, group, importedAt); err != nil {
+			return fmt.Errorf("import group: %w", err)
 		}
-	}
-
-	if err := tx.Commit(); err != nil {
-		return fmt.Errorf("commit replication import: %w", err)
 	}
 	return nil
 }

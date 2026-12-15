@@ -24,11 +24,13 @@ import (
 )
 
 type ChatMessage struct {
-	AuthorKey  string     `json:"author_key,omitempty"`
-	Revision   int64      `json:"revision,omitempty"`
-	RevisionID string     `json:"revision_id,omitempty"`
-	EditedAt   *time.Time `json:"edited_at,omitempty"`
-	IsEdit     bool       `json:"-"`
+	DeliveryStatus    string     `json:"delivery_status,omitempty"`
+	DeliveryUpdatedAt int64      `json:"delivery_updated_at,omitempty"`
+	AuthorKey         string     `json:"author_key,omitempty"`
+	Revision          int64      `json:"revision,omitempty"`
+	RevisionID        string     `json:"revision_id,omitempty"`
+	EditedAt          *time.Time `json:"edited_at,omitempty"`
+	IsEdit            bool       `json:"-"`
 
 	ReplyMarkup     *InlineKeyboardMarkup `json:"reply_markup,omitempty"`
 	ReplyParameters *ReplyParameters      `json:"reply_parameters,omitempty"`
@@ -100,6 +102,7 @@ type messengerOpts struct {
 	peerFlag         muninn.PeerFlag
 	chunkTTL         string
 	defaultChunkTTL  string
+	botUpdates       bool
 }
 
 // WithChunkTTL explicitly replaces the saved default, including when resetting to 1w.
@@ -145,6 +148,7 @@ func (m *Messenger) account() accountSnapshot {
 }
 
 type Messenger struct {
+	profileMu         sync.RWMutex
 	identityMu        sync.RWMutex
 	legacy            legacyDevice
 	messageEditMu     sync.Mutex
@@ -204,7 +208,7 @@ type Messenger struct {
 	reloginMu          sync.Mutex
 	reloginTransfer    *reloginTransferState
 	stateSyncMu        sync.Mutex
-	stateSyncRequested map[string]bool
+	stateSyncRequested map[string]syncRequest
 	stateSyncIncoming  map[string]*stateSyncIncomingTransfer
 	stateSyncOutgoing  map[string]*stateSyncOutgoingTransfer
 	replicaPeers       map[string]bool
@@ -367,6 +371,9 @@ func New(username string, muninnClient *muninn.Client, dbPath string, opts ...Me
 		oldUsername = peerID
 	}
 	key := oldUsername + ":" + crypto.EncodeKey(signPub)
+	if o.botUpdates {
+		st.EnableBotUpdates(crypto.EncodeKey(signPub))
+	}
 	var legacy legacyDevice
 	if keysErr == nil {
 		legacy, err = rememberLegacyDevice(st, appCfg.PeerID, key)
@@ -380,6 +387,15 @@ func New(username string, muninnClient *muninn.Client, dbPath string, opts ...Me
 	}
 	if err := st.SaveAppConfig(appCfg); err != nil {
 		return nil, err
+	}
+	// A stopped device may have been offline longer than the message TTL.
+	// Resolve its queue before any history can be read or retried.
+	now := time.Now()
+	if err := st.DeleteExpiredChunks(now); err != nil {
+		return nil, fmt.Errorf("expire stored chunks: %w", err)
+	}
+	if err := st.DeleteExpiredPendingChunks(now); err != nil {
+		return nil, fmt.Errorf("expire outgoing queue: %w", err)
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	m := &Messenger{
@@ -411,7 +427,7 @@ func New(username string, muninnClient *muninn.Client, dbPath string, opts ...Me
 		pendingFileDownloads: make(map[string]*pendingFileDownload),
 		processingMsg:        make(map[string]bool),
 		appConfig:            appCfg,
-		stateSyncRequested:   make(map[string]bool),
+		stateSyncRequested:   make(map[string]syncRequest),
 		stateSyncIncoming:    make(map[string]*stateSyncIncomingTransfer),
 		stateSyncOutgoing:    make(map[string]*stateSyncOutgoingTransfer),
 		replicaPeers:         make(map[string]bool),
@@ -419,6 +435,7 @@ func New(username string, muninnClient *muninn.Client, dbPath string, opts ...Me
 	m.async = newAsyncPool(ctx, asyncWorkerCount, asyncQueueSize)
 
 	m.transport, err = transport.New(network, transport.Handlers{
+		AccountKey:  func() string { return m.account().Key },
 		ChatMsgChan: peerMessages, ChunkStore: m.handleChunkStore, ChunkGet: m.handleChunkGet,
 		ReloginReq: m.handleReloginRequest, ReloginResp: m.handleReloginResponse, ReloginChunk: m.handleReloginChunk,
 		StateSyncReq: m.handleStateSyncRequest, StateSyncManifest: m.handleStateSyncManifest,
@@ -689,6 +706,18 @@ func (m *Messenger) prepareFileDownload(f FileMeta, senderID string) (store.File
 	return state, true
 }
 
+// A relogin or a cancellation can invalidate a job before a worker starts it.
+func (m *Messenger) processQueuedFile(pd *pendingFileDownload) {
+	m.profileMu.RLock()
+	defer m.profileMu.RUnlock()
+	m.pendingMu.Lock()
+	active := m.pendingFileDownloads[pd.fileMeta.FileID] == pd
+	m.pendingMu.Unlock()
+	if active {
+		m.processReceivedFileFromPeer(pd.fileMeta, pd.senderID, pd.preferredPeerID)
+	}
+}
+
 func (m *Messenger) scheduleReadyFile(id string) {
 	if m.async == nil {
 		return
@@ -703,7 +732,7 @@ func (m *Messenger) scheduleReadyFile(id string) {
 	busy := m.processingMsg["file:"+id]
 	m.processingMu.Unlock()
 	if !busy && m.store.HasFileChunks(id, pd.fileMeta.TotalChunks) {
-		m.async.trySubmit(func() { m.processReceivedFileFromPeer(pd.fileMeta, pd.senderID, pd.preferredPeerID) })
+		m.async.trySubmit(func() { m.processQueuedFile(pd) })
 	}
 }
 
@@ -728,7 +757,7 @@ func (m *Messenger) checkPendingFileDownloads() {
 		if !ok {
 			continue
 		}
-		m.processReceivedFileFromPeer(pd.fileMeta, pd.senderID, pd.preferredPeerID)
+		m.processQueuedFile(pd)
 	}
 }
 
@@ -807,9 +836,15 @@ func copyConfig(cfg *config.Config) *config.Config {
 	return &copy
 }
 
-func (m *Messenger) SaveConfig(cfg *config.Config) error {
+func (m *Messenger) validatedConfig(cfg *config.Config) (*config.Config, error) {
 	if cfg == nil {
-		return fmt.Errorf("config is nil")
+		return nil, fmt.Errorf("config is nil")
+	}
+	if strings.ContainsRune(cfg.RNSConfig, 0) {
+		return nil, fmt.Errorf("invalid RNS configuration path")
+	}
+	if cfg.ChunkTTL != "" && !config.ValidChunkTTL(cfg.ChunkTTL) {
+		return nil, fmt.Errorf("invalid chunk TTL: use 1d, 1w or 1m")
 	}
 	saved := copyConfig(cfg)
 	// Device addresses are derived from the local RNS identity.
@@ -822,13 +857,21 @@ func (m *Messenger) SaveConfig(cfg *config.Config) error {
 	}
 	addresses, err := muninn.NormalizeServers(addresses)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if len(addresses) == 0 {
-		return ErrMuninnAddressRequired
+		return nil, ErrMuninnAddressRequired
 	}
 	saved.MuninnAddr = addresses[0]
 	saved.MuninnServers = addresses[1:]
+	return saved, nil
+}
+
+func (m *Messenger) SaveConfig(cfg *config.Config) error {
+	saved, err := m.validatedConfig(cfg)
+	if err != nil {
+		return err
+	}
 	m.configMu.Lock()
 	defer m.configMu.Unlock()
 	if err := m.store.SaveAppConfig(saved); err != nil {
@@ -838,7 +881,7 @@ func (m *Messenger) SaveConfig(cfg *config.Config) error {
 	// A replacement excluding the active server takes effect on recreation.
 	// Do not reinsert a server that the user explicitly removed.
 	if m.muninnClient != nil && containsMuninn(saved, m.muninnClient.BaseURL()) {
-		m.muninnClient.SetServers(addresses)
+		m.muninnClient.SetServers(append([]string{saved.MuninnAddr}, saved.MuninnServers...))
 	}
 	return nil
 }

@@ -51,7 +51,7 @@ func serveStdio(m *messenger.Messenger, input io.Reader, output io.Writer) error
 			case "edit":
 				result, err = m.EditMessage(req.Edit)
 			case "history":
-				result = m.GetMessages(req.To)
+				result, err = m.ReadMessages(req.To)
 			case "groups":
 				result, err = m.GetGroupChats()
 			case "chunk-count":

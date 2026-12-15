@@ -24,22 +24,51 @@ func RemainingChunkTTL(created time.Time, ttl int, now time.Time) int {
 // SQLite julianday does not understand every historical time.Time encoding
 // (including the timezone suffix written by the Go SQLite driver).
 func (s *SQLiteStore) deleteExpiredPayloads(table string, now time.Time) error {
+	_, err := s.expirePayloads(table, now)
+	return err
+}
+
+func (s *SQLiteStore) ExpirePending(now time.Time) ([][]byte, error) {
+	return s.expirePayloads("pending_chunks", now)
+}
+
+func (s *SQLiteStore) expirePayloads(table string, now time.Time) ([][]byte, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	rows, err := s.db.Query("SELECT file_id, chunk_index, created_at, ttl_seconds FROM " + table + " WHERE ttl_seconds > 0")
+	if err := s.expireTable("inactive_"+table, now, nil); err != nil {
+		return nil, err
+	}
+	var updates [][]byte
+	if err := s.expireTable(table, now, &updates); err != nil {
+		return nil, err
+	}
+	return updates, nil
+}
+
+func (s *SQLiteStore) expireTable(table string, now time.Time, updates *[][]byte) error {
+	tx, err := s.db.Begin()
 	if err != nil {
 		return err
 	}
-	type key struct {
-		fileID string
-		index  int
+	defer tx.Rollback()
+	checkSend := "0"
+	if table == "pending_chunks" || table == "inactive_pending_chunks" {
+		checkSend = "(placed=0 AND persist=0)"
 	}
-	var expired []key
+	rows, err := tx.Query("SELECT rowid, created_at, ttl_seconds, " + checkSend + " FROM " + table + " WHERE ttl_seconds > 0")
+	if err != nil {
+		return err
+	}
+	type expiredRow struct {
+		id    int64
+		check bool
+	}
+	var expired []expiredRow
 	for rows.Next() {
-		var k key
+		var k expiredRow
 		var created time.Time
 		var ttl int
-		if err := rows.Scan(&k.fileID, &k.index, &created, &ttl); err != nil {
+		if err := rows.Scan(&k.id, &created, &ttl, &k.check); err != nil {
 			rows.Close()
 			return err
 		}
@@ -52,18 +81,22 @@ func (s *SQLiteStore) deleteExpiredPayloads(table string, now time.Time) error {
 	if err != nil || len(expired) == 0 {
 		return err
 	}
-	tx, err := s.db.Begin()
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback()
-	statement, err := tx.Prepare("DELETE FROM " + table + " WHERE file_id = ? AND chunk_index = ?")
+	statement, err := tx.Prepare("DELETE FROM " + table + " WHERE rowid = ?")
 	if err != nil {
 		return err
 	}
 	defer statement.Close()
 	for _, k := range expired {
-		if _, err := statement.Exec(k.fileID, k.index); err != nil {
+		if k.check {
+			data, err := expireUnconfirmed(tx, table, k.id, now)
+			if err != nil {
+				return err
+			}
+			if data != nil && updates != nil {
+				*updates = append(*updates, data)
+			}
+		}
+		if _, err := statement.Exec(k.id); err != nil {
 			return err
 		}
 	}

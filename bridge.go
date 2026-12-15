@@ -21,6 +21,7 @@ import (
 )
 
 type instance struct {
+	resetEvents        chan chan struct{}
 	m                  *messenger.Messenger
 	cfg                *config.Config
 	events             chan Event
@@ -28,6 +29,7 @@ type instance struct {
 	eventMu            sync.Mutex
 	eventCallback      unsafe.Pointer
 	lastReadConnection string
+	botUpdates         bool
 }
 
 type Event struct {
@@ -86,11 +88,12 @@ func messenger_create_with_config(jsonConfig, dbPath *C.char) C.long {
 	var cfg struct {
 		config.Config
 		ReplaceExisting bool `json:"replace_existing"`
+		BotUpdates      bool `json:"bot_updates"`
 	}
 	if err := json.Unmarshal([]byte(C.GoString(jsonConfig)), &cfg); err != nil {
 		return -3
 	}
-	return createMessengerOwned(cfg.ReplaceExisting, cfg.Username, cfg.MuninnAddr, C.GoString(dbPath), cfg.ChunkTTL, cfg.PeerFlag, cfg.MuninnServers, cfg.RNSConfig)
+	return createMessengerConfigured(cfg.ReplaceExisting, cfg.BotUpdates, cfg.Username, cfg.MuninnAddr, C.GoString(dbPath), cfg.ChunkTTL, cfg.PeerFlag, cfg.MuninnServers, cfg.RNSConfig)
 }
 
 func createMessenger(goUser, goMuninn, goDB, goTTL, requestedPeerFlag string, servers []string, rnsConfig string) C.long {
@@ -98,6 +101,10 @@ func createMessenger(goUser, goMuninn, goDB, goTTL, requestedPeerFlag string, se
 }
 
 func createMessengerOwned(replaceExisting bool, goUser, goMuninn, goDB, goTTL, requestedPeerFlag string, servers []string, rnsConfig string) C.long {
+	return createMessengerConfigured(replaceExisting, false, goUser, goMuninn, goDB, goTTL, requestedPeerFlag, servers, rnsConfig)
+}
+
+func createMessengerConfigured(replaceExisting, botUpdates bool, goUser, goMuninn, goDB, goTTL, requestedPeerFlag string, servers []string, rnsConfig string) C.long {
 	instanceLifecycleMu.Lock()
 	defer instanceLifecycleMu.Unlock()
 	if goUser == "" {
@@ -153,6 +160,9 @@ func createMessengerOwned(replaceExisting bool, goUser, goMuninn, goDB, goTTL, r
 	}
 
 	var mOpts []messenger.MessengerOption
+	if botUpdates {
+		mOpts = append(mOpts, messenger.WithBotUpdates())
+	}
 	if requestedPeerFlag != "" {
 		mOpts = append(mOpts, messenger.WithPeerFlag(peerFlag))
 	}
@@ -198,14 +208,18 @@ func createMessengerOwned(replaceExisting bool, goUser, goMuninn, goDB, goTTL, r
 	}
 	if err := m.SaveConfig(cfg); err != nil {
 		log.Printf("save config to db: %v", err)
+		m.Shutdown()
+		return -2
 	}
 	log.Printf("config loaded from db, username=%s", cfg.Username)
 
 	inst := &instance{
-		m:      m,
-		cfg:    cfg,
-		events: make(chan Event, 100),
-		done:   make(chan struct{}),
+		resetEvents: make(chan chan struct{}),
+		m:           m,
+		cfg:         cfg,
+		events:      make(chan Event, 100),
+		done:        make(chan struct{}),
+		botUpdates:  botUpdates,
 	}
 
 	go inst.eventLoop()
@@ -227,12 +241,38 @@ func parsePeerFlag(value string) (muninn.PeerFlag, bool) {
 }
 
 func (inst *instance) eventLoop() {
+	for {
+		reset := inst.forwardEvents()
+		if reset == nil {
+			return
+		}
+		// The old subscriptions are closed and this is the only producer.
+		inst.eventMu.Lock()
+		for len(inst.events) > 0 {
+			select {
+			case <-inst.events:
+			default:
+			}
+		}
+		inst.lastReadConnection = ""
+		inst.eventMu.Unlock()
+		close(reset)
+	}
+}
+
+func (inst *instance) forwardEvents() chan struct{} {
 	peerCh := inst.m.SubscribePeers()
-	msgCh := inst.m.SubscribeMessages()
-	fileReadyCh := inst.m.SubscribeFileReady()
 	defer inst.m.UnsubscribePeers(peerCh)
-	defer inst.m.UnsubscribeMessages(msgCh)
-	defer inst.m.UnsubscribeFileReady(fileReadyCh)
+	var msgCh chan messenger.ChatMessage
+	var fileReadyCh chan messenger.FileReadyEvent
+	if !inst.botUpdates {
+		// Bots already persist messages and file completion in their original
+		// transactions, independently of these best-effort UI subscriptions.
+		msgCh = inst.m.SubscribeMessages()
+		fileReadyCh = inst.m.SubscribeFileReady()
+		defer inst.m.UnsubscribeMessages(msgCh)
+		defer inst.m.UnsubscribeFileReady(fileReadyCh)
+	}
 	lastConnection := ""
 	inst.pushConnectionState(&lastConnection)
 
@@ -261,8 +301,10 @@ func (inst *instance) eventLoop() {
 			data, _ := json.Marshal(fileReady)
 			inst.pushEvent("file_ready", data)
 
+		case reset := <-inst.resetEvents:
+			return reset
 		case <-inst.done:
-			return
+			return nil
 		}
 	}
 }
@@ -285,6 +327,9 @@ func (inst *instance) pushConnectionState(last *string) {
 }
 
 func (inst *instance) pushEvent(typ string, data json.RawMessage) bool {
+	if inst.botUpdates {
+		return inst.m.StoreBotSnapshot(typ, data) == nil
+	}
 	inst.eventMu.Lock()
 	defer inst.eventMu.Unlock()
 	// Even a full event queue must wake the durable notification drain.
@@ -418,13 +463,7 @@ func messenger_get_messages(handle C.long, peerID *C.char) *C.char {
 	if inst == nil {
 		return errorJSON("invalid handle")
 	}
-	messages := inst.m.GetMessages(C.GoString(peerID))
-	if messages == nil {
-		return C.CString("[]")
-	}
-	// Sort by timestamp
-	data, _ := json.Marshal(messages)
-	return C.CString(string(data))
+	return historyJSON(inst.m.ReadMessages(C.GoString(peerID)))
 }
 
 //export messenger_get_messages_paginated
@@ -433,12 +472,7 @@ func messenger_get_messages_paginated(handle C.long, peerID *C.char, limit, offs
 	if inst == nil {
 		return errorJSON("invalid handle")
 	}
-	messages := inst.m.GetMessagesDesc(C.GoString(peerID), int(limit), int(offset))
-	if messages == nil {
-		return C.CString("[]")
-	}
-	data, _ := json.Marshal(messages)
-	return C.CString(string(data))
+	return historyJSON(inst.m.ReadMessagesDesc(C.GoString(peerID), int(limit), int(offset)))
 }
 
 // Success means the message was committed locally, including a failed send
@@ -796,12 +830,23 @@ func messenger_generate_relogin_signature(handle C.long) *C.char {
 
 //export messenger_apply_relogin_signature
 func messenger_apply_relogin_signature(handle C.long, signature *C.char) *C.char {
+	instanceLifecycleMu.RLock()
+	defer instanceLifecycleMu.RUnlock()
 	inst := getInstance(int64(handle))
 	if inst == nil {
 		return errorJSON("invalid handle")
 	}
 	if err := inst.m.ApplyReloginSignature(C.GoString(signature)); err != nil {
 		return errorJSON(err.Error())
+	}
+	if inst.resetEvents != nil {
+		reset := make(chan struct{})
+		select {
+		case inst.resetEvents <- reset:
+			<-reset
+		case <-inst.done:
+			return errorJSON("instance closed")
+		}
 	}
 	return okJSON()
 }
@@ -989,6 +1034,8 @@ func messenger_pending_notifications(handle C.long) *C.char {
 
 //export messenger_ack_notification
 func messenger_ack_notification(handle C.long, id *C.char) *C.char {
+	instanceLifecycleMu.RLock()
+	defer instanceLifecycleMu.RUnlock()
 	inst := getInstance(int64(handle))
 	if inst == nil {
 		return errorJSON("invalid handle")

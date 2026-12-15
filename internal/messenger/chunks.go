@@ -101,8 +101,12 @@ func (m *Messenger) chunkCleanupLoop() {
 			if err := m.store.DeleteExpiredChunks(now); err != nil {
 				log.Printf("cleanup expired chunks: %v", err)
 			}
-			if err := m.store.DeleteExpiredPendingChunks(now); err != nil {
+			if updates, err := m.store.ExpirePending(now); err != nil {
 				log.Printf("cleanup expired pending chunks: %v", err)
+			} else {
+				for _, data := range updates {
+					m.publishPlacement(data)
+				}
 			}
 			if err := m.store.DeleteChunksWithMessage(); err != nil {
 				log.Printf("cleanup message chunks: %v", err)
@@ -334,5 +338,9 @@ func (m *Messenger) ListFailedChunks() ([]store.FailedChunk, error) {
 }
 
 func (m *Messenger) IsChunkFailed(fileID string, chunkIndex int) bool {
-	return m.store.IsChunkFailed(fileID, chunkIndex)
+	failed, err := m.store.IsChunkFailed(fileID, chunkIndex)
+	if err != nil {
+		log.Printf("read failed chunk state: %v", err)
+	}
+	return failed
 }

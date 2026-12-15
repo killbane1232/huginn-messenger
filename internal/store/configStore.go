@@ -34,12 +34,14 @@ func (s *SQLiteStore) GetConfigValue(name string) (string, error) {
 	return value, err
 }
 
+const setConfigSQL = `INSERT INTO config_values (name, value) VALUES (?, ?)
+			ON CONFLICT(name) DO UPDATE SET value = excluded.value`
+
 func (s *SQLiteStore) SetConfigValue(name, value string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	_, err := s.db.Exec(
-		`INSERT INTO config_values (name, value) VALUES (?, ?)
-			ON CONFLICT(name) DO UPDATE SET value = excluded.value`,
+		setConfigSQL,
 		name, value,
 	)
 	return err
@@ -53,90 +55,94 @@ func (s *SQLiteStore) SaveKeysJSON(data string) error {
 	return s.SetConfigValue(ConfigCryptoKeys, data)
 }
 
+// A single statement reads a consistent snapshot, including when another
+// process is replacing the active directory and its fallback addresses.
 func (s *SQLiteStore) LoadAppConfig() (*config.Config, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	rows, err := s.db.Query(`SELECT name, value FROM config_values WHERE name IN (?,?,?,?,?,?,?)`,
+		"rns_config", ConfigUsername, ConfigMuninn, ConfigMuninnServers, ConfigPeerID, ConfigChunkTTL, ConfigPeerFlag)
+	if err != nil {
+		return nil, fmt.Errorf("read app configuration: %w", err)
+	}
+	defer rows.Close()
 	cfg := &config.Config{}
-	hasValue := false
-	if v, err := s.GetConfigValue("rns_config"); err == nil {
-		cfg.RNSConfig = v
-		hasValue = true
-	}
-
-	if v, err := s.GetConfigValue(ConfigUsername); err == nil {
-		cfg.Username = v
-		hasValue = true
-	}
-	if v, err := s.GetConfigValue(ConfigMuninn); err == nil {
-		cfg.MuninnAddr = v
-		hasValue = true
-	}
-	if v, err := s.GetConfigValue(ConfigMuninnServers); err == nil {
-		if err := json.Unmarshal([]byte(v), &cfg.MuninnServers); err != nil {
-			return nil, fmt.Errorf("parse muninn_servers: %w", err)
+	found := false
+	for rows.Next() {
+		var name, value string
+		if err := rows.Scan(&name, &value); err != nil {
+			return nil, fmt.Errorf("read config field: %w", err)
 		}
-		hasValue = true
+		found = true
+		switch name {
+		case "rns_config":
+			cfg.RNSConfig = value
+		case ConfigUsername:
+			cfg.Username = value
+		case ConfigMuninn:
+			cfg.MuninnAddr = value
+		case ConfigMuninnServers:
+			if err := json.Unmarshal([]byte(value), &cfg.MuninnServers); err != nil {
+				return nil, fmt.Errorf("parse muninn_servers: %w", err)
+			}
+		case ConfigPeerID:
+			cfg.PeerID = value
+		case ConfigChunkTTL:
+			cfg.ChunkTTL = value
+		case ConfigPeerFlag:
+			cfg.PeerFlag = value
+		}
 	}
-	if v, err := s.GetConfigValue(ConfigPeerID); err == nil {
-		cfg.PeerID = v
-		hasValue = true
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("read app configuration: %w", err)
 	}
-	if v, err := s.GetConfigValue(ConfigChunkTTL); err == nil {
-		cfg.ChunkTTL = v
-		hasValue = true
-	}
-	if v, err := s.GetConfigValue(ConfigPeerFlag); err == nil {
-		cfg.PeerFlag = v
-		hasValue = true
-	}
-	if !hasValue {
+	if !found {
 		return nil, ErrConfigNotFound
 	}
 	return cfg, nil
 }
 
 func (s *SQLiteStore) SaveAppConfig(cfg *config.Config) error {
-	if cfg == nil {
-		return fmt.Errorf("config is nil")
-	}
-	if err := s.SetConfigValue("rns_config", cfg.RNSConfig); err != nil {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	tx, err := s.db.Begin()
+	if err != nil {
 		return err
 	}
-	if cfg.Username != "" {
-		if err := s.SetConfigValue(ConfigUsername, cfg.Username); err != nil {
-			return err
-		}
+	defer tx.Rollback()
+	if err = saveAppConfig(tx, cfg); err != nil {
+		return err
 	}
-	if cfg.MuninnAddr != "" {
-		if err := s.SetConfigValue(ConfigMuninn, cfg.MuninnAddr); err != nil {
-			return err
-		}
+	return tx.Commit()
+}
+
+func saveAppConfig(tx *sql.Tx, cfg *config.Config) error {
+	if cfg == nil {
+		return errors.New("config is nil")
 	}
 	servers, err := json.Marshal(cfg.MuninnServers)
 	if err != nil {
 		return err
 	}
-	if err := s.SetConfigValue(ConfigMuninnServers, string(servers)); err != nil {
-		return err
-	}
-	if cfg.PeerID != "" {
-		if err := s.SetConfigValue(ConfigPeerID, cfg.PeerID); err != nil {
-			return err
+	for _, kv := range [][2]string{
+		{"rns_config", cfg.RNSConfig}, {ConfigUsername, cfg.Username}, {ConfigMuninn, cfg.MuninnAddr},
+		{ConfigMuninnServers, string(servers)}, {ConfigPeerID, cfg.PeerID}, {ConfigChunkTTL, cfg.ChunkTTL}, {ConfigPeerFlag, cfg.PeerFlag},
+	} {
+		// Legacy partial profiles omit optional identity and delivery fields.
+		if kv[1] == "" && kv[0] != "rns_config" && kv[0] != ConfigMuninn {
+			continue
 		}
-	}
-	if cfg.ChunkTTL != "" {
-		if err := s.SetConfigValue(ConfigChunkTTL, cfg.ChunkTTL); err != nil {
-			return err
-		}
-	}
-	if cfg.PeerFlag != "" {
-		if err := s.SetConfigValue(ConfigPeerFlag, cfg.PeerFlag); err != nil {
-			return err
+		if _, err := tx.Exec(setConfigSQL, kv[0], kv[1]); err != nil {
+			return fmt.Errorf("save %s: %w", kv[0], err)
 		}
 	}
 	return nil
 }
 
 func (s *SQLiteStore) ImportLegacyFiles(dbDir string) error {
-	if _, err := s.GetConfigValue(ConfigCryptoKeys); errors.Is(err, ErrConfigNotFound) {
+	if _, err := s.GetConfigValue(ConfigCryptoKeys); err != nil && !errors.Is(err, ErrConfigNotFound) {
+		return err
+	} else if errors.Is(err, ErrConfigNotFound) {
 		keysPath := filepath.Join(dbDir, "keys.conf")
 		if data, err := os.ReadFile(keysPath); err == nil {
 			if err := s.SaveKeysJSON(string(data)); err != nil {
@@ -145,7 +151,9 @@ func (s *SQLiteStore) ImportLegacyFiles(dbDir string) error {
 		}
 	}
 
-	if _, err := s.LoadAppConfig(); errors.Is(err, ErrConfigNotFound) {
+	if _, err := s.LoadAppConfig(); err != nil && !errors.Is(err, ErrConfigNotFound) {
+		return err
+	} else if errors.Is(err, ErrConfigNotFound) {
 		configPath := filepath.Join(dbDir, "config.conf")
 		if data, err := os.ReadFile(configPath); err == nil {
 			var cfg config.Config

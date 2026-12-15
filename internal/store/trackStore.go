@@ -1,6 +1,9 @@
 package store
 
-import "time"
+import (
+	"database/sql"
+	"time"
+)
 
 type FailedChunk struct {
 	FileID      string
@@ -10,22 +13,22 @@ type FailedChunk struct {
 	TTLSeconds  int
 }
 
-func (s *SQLiteStore) GetLastChunkCheck(recipientID string) int64 {
+func (s *SQLiteStore) GetLastChunkCheck(recipientID string) (int64, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	var val int64
 	err := s.db.QueryRow(`SELECT last_check FROM last_check WHERE recipient_id = ?`, recipientID).Scan(&val)
-	if err != nil {
-		return 0
+	if err == sql.ErrNoRows {
+		return 0, nil
 	}
-	return val
+	return val, err
 }
 
 func (s *SQLiteStore) SetLastChunkCheck(recipientID string, unix int64) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	_, err := s.db.Exec(
-		`INSERT OR REPLACE INTO last_check (recipient_id, last_check) VALUES (?, ?)`,
+		`INSERT INTO last_check (recipient_id,last_check) VALUES (?,?) ON CONFLICT(recipient_id) DO UPDATE SET last_check=MAX(last_check,excluded.last_check)`,
 		recipientID, unix,
 	)
 	return err
@@ -51,15 +54,12 @@ func (s *SQLiteStore) DeleteFailedChunk(fileID string, chunkIndex int) error {
 	return err
 }
 
-func (s *SQLiteStore) IsChunkFailed(fileID string, chunkIndex int) bool {
+func (s *SQLiteStore) IsChunkFailed(fileID string, chunkIndex int) (bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	var count int
 	err := s.db.QueryRow(`SELECT COUNT(*) FROM failed_chunks WHERE file_id = ? AND chunk_index = ?`, fileID, chunkIndex).Scan(&count)
-	if err != nil {
-		return false
-	}
-	return count > 0
+	return count > 0, err
 }
 
 func (s *SQLiteStore) ListFailedChunks(recipientID string) ([]FailedChunk, error) {
@@ -85,6 +85,9 @@ func (s *SQLiteStore) ListFailedChunks(recipientID string) ([]FailedChunk, error
 func (s *SQLiteStore) DeleteExpiredFailedChunks(now int64) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if _, err := s.db.Exec(`DELETE FROM inactive_failed_chunks WHERE created_at + ttl_seconds <= ?`, now); err != nil {
+		return err
+	}
 	_, err := s.db.Exec(`DELETE FROM failed_chunks WHERE created_at + ttl_seconds <= ?`, now)
 	return err
 }

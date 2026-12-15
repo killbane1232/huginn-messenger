@@ -26,6 +26,7 @@ type Network interface {
 }
 
 type Handlers struct {
+	AccountKey        func() string
 	ChatMsgChan       chan protocol.ChatMessage
 	ChunkStore        func(peerID string, req protocol.ChunkStoreRequest) error
 	ChunkGet          func(peerID string, req protocol.ChunkGetRequest) (data []byte, ttlSeconds int, ok bool)
@@ -67,6 +68,10 @@ func (m *Manager) onMessage(remoteID string, env protocol.Envelope) {
 		var chat protocol.ChatMessage
 		if json.Unmarshal(env.Data, &chat) == nil {
 			chat.From = remoteID
+			// Bind frames from older senders to the account active at enqueue time.
+			if chat.RecipientKey == "" && m.AccountKey != nil {
+				chat.RecipientKey = m.AccountKey()
+			}
 			select {
 			case m.ChatMsgChan <- chat:
 			default:
@@ -192,7 +197,11 @@ func (m *Manager) sendEnvelope(remoteID, msgType string, v any) error {
 }
 
 func (m *Manager) SendMessage(remoteID, text string, timestamp time.Time, msgID string) error {
-	return m.sendEnvelope(remoteID, protocol.MsgTypeChat, protocol.ChatMessage{From: m.network.Address(), Text: text, Timestamp: timestamp, MsgID: msgID})
+	return m.SendMessageTo(remoteID, "", text, timestamp, msgID)
+}
+
+func (m *Manager) SendMessageTo(remoteID, recipientKey, text string, timestamp time.Time, msgID string) error {
+	return m.sendEnvelope(remoteID, protocol.MsgTypeChat, protocol.ChatMessage{RecipientKey: recipientKey, From: m.network.Address(), Text: text, Timestamp: timestamp, MsgID: msgID})
 }
 
 func (m *Manager) SendChunkStore(remoteID string, req protocol.ChunkStoreRequest) error {

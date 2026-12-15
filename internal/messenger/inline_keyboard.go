@@ -89,6 +89,8 @@ func (m *Messenger) SendMessageResult(to, text string, files []string, ttl int, 
 }
 
 func (m *Messenger) SendMessageWithOptions(to, text string, files []string, ttl int, options MessageOptions) (*ChatMessage, error) {
+	m.profileMu.RLock()
+	defer m.profileMu.RUnlock()
 	account := m.account()
 	if err := options.ReplyMarkup.Validate(); err != nil {
 		return nil, err
@@ -118,6 +120,8 @@ func (m *Messenger) SendCallback(messageID string, row, column, ttl int) error {
 }
 
 func (m *Messenger) SendCallbackRequest(req CallbackRequest, ttl int) error {
+	m.profileMu.RLock()
+	defer m.profileMu.RUnlock()
 	account := m.account()
 	messageID, row, column := req.MessageID, req.Row, req.Column
 	data, err := m.store.GetMessage(messageID)
