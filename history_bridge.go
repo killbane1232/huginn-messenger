@@ -58,3 +58,23 @@ func messenger_get_chat_previews(handle C.long, request *C.char) *C.char {
 	previews, err := inst.m.ReadPreviews(req.ChatIDs)
 	return historyJSON(map[string]map[string]messenger.ChatMessage{"previews": previews}, err)
 }
+
+//export messenger_ack_notifications
+func messenger_ack_notifications(handle C.long, request *C.char) *C.char {
+	instanceLifecycleMu.RLock()
+	defer instanceLifecycleMu.RUnlock()
+	inst := getInstance(int64(handle))
+	if inst == nil {
+		return errorJSON("invalid handle")
+	}
+	var req struct {
+		IDs []string `json:"message_ids"`
+	}
+	if json.Unmarshal([]byte(C.GoString(request)), &req) != nil || req.IDs == nil {
+		return errorJSON("invalid notification batch")
+	}
+	if err := inst.m.AckNotifications(req.IDs); err != nil {
+		return errorJSON(err.Error())
+	}
+	return okJSON()
+}

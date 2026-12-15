@@ -997,6 +997,8 @@ func messenger_pending_notifications(handle C.long) *C.char {
 
 //export messenger_ack_notification
 func messenger_ack_notification(handle C.long, id *C.char) *C.char {
+	instanceLifecycleMu.RLock()
+	defer instanceLifecycleMu.RUnlock()
 	inst := getInstance(int64(handle))
 	if inst == nil {
 		return errorJSON("invalid handle")

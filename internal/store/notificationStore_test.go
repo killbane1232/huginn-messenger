@@ -58,3 +58,42 @@ func TestNotificationInboxSurvivesRestartAndEventOverflow(t *testing.T) {
 		t.Fatalf("deleted message notified: %q, %v", batch, err)
 	}
 }
+
+func TestAcknowledgeOnlyVisibleIDs(t *testing.T) {
+	s, err := New(filepath.Join(t.TempDir(), "ack.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	var ids []string
+	for i := range 137 {
+		id := fmt.Sprint(i)
+		if err := s.SaveMessage(id, "sender", "sender", fmt.Sprint(i%2), []byte(id), time.Now()); err != nil {
+			t.Fatal(err)
+		}
+		if i%2 == 0 && i != 136 {
+			ids = append(ids, id)
+		}
+	}
+	if _, err := s.db.Exec(`CREATE TRIGGER stop_ack BEFORE DELETE ON notification_inbox WHEN OLD.message_uid='44' BEGIN SELECT RAISE(ABORT,'abort'); END`); err != nil {
+		t.Fatal(err)
+	}
+	if s.AckNotifications(ids) == nil {
+		t.Fatal("expected a batch error")
+	}
+	if rows, err := s.PendingNotifications(200); err != nil || len(rows) != 137 {
+		t.Fatal("partial ack", err)
+	}
+	if _, err = s.db.Exec("DROP TRIGGER stop_ack"); err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		if err = s.AckNotifications(ids); err != nil {
+			t.Fatal(err)
+		}
+	}
+	rows, err := s.PendingNotifications(200)
+	if err != nil || len(rows) != 69 || string(rows[0]) != "1" || string(rows[68]) != "136" {
+		t.Fatal("missing unrelated notifications", err)
+	}
+}
