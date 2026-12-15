@@ -205,7 +205,7 @@ type Messenger struct {
 	reloginMu          sync.Mutex
 	reloginTransfer    *reloginTransferState
 	stateSyncMu        sync.Mutex
-	stateSyncRequested map[string]bool
+	stateSyncRequested map[string]syncRequest
 	stateSyncIncoming  map[string]*stateSyncIncomingTransfer
 	stateSyncOutgoing  map[string]*stateSyncOutgoingTransfer
 	replicaPeers       map[string]bool
@@ -415,7 +415,7 @@ func New(username string, muninnClient *muninn.Client, dbPath string, opts ...Me
 		pendingFileDownloads: make(map[string]*pendingFileDownload),
 		processingMsg:        make(map[string]bool),
 		appConfig:            appCfg,
-		stateSyncRequested:   make(map[string]bool),
+		stateSyncRequested:   make(map[string]syncRequest),
 		stateSyncIncoming:    make(map[string]*stateSyncIncomingTransfer),
 		stateSyncOutgoing:    make(map[string]*stateSyncOutgoingTransfer),
 		replicaPeers:         make(map[string]bool),

@@ -59,9 +59,12 @@ type ReloginChunk struct {
 	Data       []byte `json:"data"`
 }
 
-type StateSyncRequest struct{}
+type StateSyncRequest struct {
+	RequestID string `json:"request_id,omitempty"`
+}
 
 type StateSyncManifest struct {
+	RequestID  string `json:"request_id,omitempty"`
 	TransferID string `json:"transfer_id,omitempty"`
 	Checkpoint int64  `json:"checkpoint,omitempty"`
 	ChunkCount int    `json:"chunk_count,omitempty"`

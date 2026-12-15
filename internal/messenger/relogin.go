@@ -140,17 +140,18 @@ func (m *Messenger) ApplyReloginSignature(signature string) error {
 	cfg := copyConfig(m.appConfig)
 	cfg.Username = peer.Login
 	cfg, err = m.validatedConfig(cfg)
+	m.stateSyncMu.Lock()
 	if err == nil {
 		err = m.store.ImportProfile(result.snapshot, result.keysData, cfg)
 	}
 	if err != nil {
+		m.stateSyncMu.Unlock()
 		m.configMu.Unlock()
 		m.downloadMu.Unlock()
 		return fmt.Errorf("import relogin profile: %w", err)
 	}
 	m.appConfig = cfg
 	peerUsername := peer.Login
-	m.stateSyncMu.Lock()
 	m.identityMu.Lock()
 	m.signPublic, m.signPrivate, m.encPrivate, m.encPublic = signPublic, signPrivate, encPrivate, encPublic
 	m.Key, m.Username = peer.Key(), peerUsername

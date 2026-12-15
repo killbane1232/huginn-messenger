@@ -11,7 +11,6 @@ import (
 	"github.com/killbane1232/huginn-messenger/internal/crypto"
 	"github.com/killbane1232/huginn-messenger/internal/muninn"
 	"github.com/killbane1232/huginn-messenger/internal/store"
-	//"runtime/debug"
 )
 
 const invitePrefix = "__group_invite__:"
@@ -40,26 +39,14 @@ func (m *Messenger) checkInviteText(text string) string {
 	}
 	inv, err := parseInvitePayload(text)
 	if err != nil {
-		log.Printf("parse invite: %v", err)
-		return text
+		return "Invalid group invitation. Request a new invitation."
 	}
-	existing, _ := m.store.GetGroupChat(inv.UID)
-	if existing == nil {
-		gc := &store.GroupChat{
-			UID:         inv.UID,
-			Name:        inv.Name,
-			EncPrivate:  inv.EncPrivate,
-			EncPublic:   inv.EncPublic,
-			SignPrivate: inv.SignPrivate,
-			SignPublic:  inv.SignPublic,
-			CreatedAt:   time.Now(),
-		}
-		if err := m.store.CreateGroupChat(gc); err != nil {
-			log.Printf("save group invite: %v", err)
-		} else {
-			log.Printf("joined group %s (%s) via invite", inv.Name, inv.UID)
-		}
+	gc := &store.GroupChat{UID: inv.UID, Name: inv.Name, EncPrivate: inv.EncPrivate, EncPublic: inv.EncPublic, SignPrivate: inv.SignPrivate, SignPublic: inv.SignPublic, CreatedAt: time.Now()}
+	if err := m.store.CreateGroupChat(gc); err != nil {
+		log.Printf("cannot join group: %v", err)
+		return "Cannot join group. Request a new invitation."
 	}
+	m.wakeRNS()
 	return fmt.Sprintf("You were invited to group chat: %s", inv.Name)
 }
 

@@ -19,7 +19,8 @@ func TestDeleteChatPersistsAndRejectsReplayedHistory(t *testing.T) {
 	if err := s.StorePeer("alice", "alice:key", "enc", "key", now, false); err != nil {
 		t.Fatal(err)
 	}
-	group := &GroupChat{UID: "group", Name: "Friends", EncPrivate: "enc", SignPrivate: "sign", CreatedAt: now}
+	gc := validTestGroup(t, "group", "Friends", now)
+	group := &gc
 	if err := s.CreateGroupChat(group); err != nil {
 		t.Fatal(err)
 	}

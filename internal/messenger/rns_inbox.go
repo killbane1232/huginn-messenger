@@ -33,7 +33,8 @@ func (m *Messenger) inboxRecipients() ([]muninn.InboxRecipient, error) {
 	for _, group := range groups {
 		key, err := base64.StdEncoding.DecodeString(group.SignPrivate)
 		if err != nil || len(key) != ed25519.PrivateKeySize {
-			return nil, errors.New("invalid group signing key")
+			log.Printf("skipping group %q: invalid signing key; request a fresh invitation", group.UID)
+			continue
 		}
 		recipients = append(recipients, sign(group.UID+":"+group.SignPublic, key))
 	}

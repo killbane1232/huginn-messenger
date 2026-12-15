@@ -5,6 +5,8 @@ import (
 	"reflect"
 	"testing"
 	"time"
+
+	"github.com/killbane1232/huginn-messenger/internal/crypto"
 )
 
 func TestReplicationSnapshotRoundTrip(t *testing.T) {
@@ -28,15 +30,7 @@ func TestReplicationSnapshotRoundTrip(t *testing.T) {
 	if err := source.StorePeer("alice", "alice:signature", "enc", "signature", createdAt, false); err != nil {
 		t.Fatalf("StorePeer: %v", err)
 	}
-	group := GroupChat{
-		UID:         "group-1",
-		Name:        "Group",
-		EncPrivate:  "enc-private",
-		EncPublic:   "enc-public",
-		SignPrivate: "sign-private",
-		SignPublic:  "sign-public",
-		CreatedAt:   createdAt,
-	}
+	group := validTestGroup(t, "group-1", "Group", createdAt)
 	if err := source.CreateGroupChat(&group); err != nil {
 		t.Fatalf("CreateGroupChat: %v", err)
 	}
@@ -73,4 +67,17 @@ func TestReplicationSnapshotRoundTrip(t *testing.T) {
 	if !reflect.DeepEqual(second, snapshot) {
 		t.Fatalf("second snapshot = %#v, want %#v", second, snapshot)
 	}
+}
+
+func validTestGroup(t *testing.T, uid, name string, created time.Time) GroupChat {
+	t.Helper()
+	pub, priv, err := crypto.GenerateSigningKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	encPriv, encPub, err := crypto.GenerateEncryptionKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return GroupChat{UID: uid, Name: name, SignPublic: crypto.EncodeKey(pub), SignPrivate: crypto.EncodeKey(priv), EncPublic: crypto.EncodeKey(encPub), EncPrivate: crypto.EncodeKey(encPriv), CreatedAt: created}
 }

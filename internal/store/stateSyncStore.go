@@ -9,6 +9,7 @@ import (
 // MessageReplicationDelta contains the messages that existed locally during a
 // bounded interval. Checkpoint is the inclusive upper bound of that interval.
 type MessageReplicationDelta struct {
+	Groups     []GroupChat         `json:"groups,omitempty"`
 	PeerNames  []PeerName          `json:"peer_names,omitempty"`
 	Version    int                 `json:"version"`
 	Checkpoint int64               `json:"checkpoint"`
@@ -115,6 +116,10 @@ func (s *SQLiteStore) ExportMessagesForStateSync(since, checkpoint time.Time) (M
 	if err != nil {
 		return MessageReplicationDelta{}, err
 	}
+	delta.Groups, err = readReplicatedGroups(s.db, sinceUnixMicro, checkpointUnixMicro)
+	if err != nil {
+		return MessageReplicationDelta{}, err
+	}
 	return delta, nil
 }
 
@@ -136,6 +141,11 @@ func (s *SQLiteStore) ImportStateSyncDelta(delta MessageReplicationDelta) ([]Rep
 	defer tx.Rollback()
 	importedAt := time.Now().UTC().UnixMicro()
 
+	for _, g := range delta.Groups {
+		if err := mergeGroup(tx, g, importedAt); err != nil {
+			return nil, fmt.Errorf("import group: %w", err)
+		}
+	}
 	if err := importPeerNames(tx, delta.PeerNames, importedAt); err != nil {
 		return nil, err
 	}

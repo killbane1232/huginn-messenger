@@ -1,8 +1,11 @@
 package messenger
 
 import (
+	"crypto/ed25519"
+	"database/sql"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"strings"
@@ -307,16 +310,29 @@ func (m *Messenger) collectAndProcessMessage(msgID string, records []muninn.Chun
 		return
 	}
 
-	senderPeer := m.findPeerByKey(records[0].SenderID)
+	// A signed message carries a stable sender identity. A current directory
+	// registration is only necessary for connecting to an active device.
+	sender := records[0].SenderID
+	var senderPeer *muninn.Peer
+	if i := strings.LastIndexByte(sender, ':'); i > 0 {
+		senderPeer = &muninn.Peer{Login: sender[:i], SignatureKey: sender[i+1:]}
+		if senderPeer.Key() != sender {
+			return
+		}
+	} else {
+		senderPeer = m.findPeerByKey(sender)
+	}
 	if senderPeer == nil {
-		log.Printf("sender %s not found for %s", records[0].SenderID, msgID)
 		return
 	}
-
 	senderSignKey, err := crypto.DecodeKey(senderPeer.SignatureKey)
-	if err != nil {
-		log.Printf("decode sender sign key: %v", err)
+	if err != nil || len(senderSignKey) != ed25519.PublicKeySize {
 		return
+	}
+	for _, env := range envelopes {
+		if env.MessageID != msgID || env.TotalChunks != totalChunks || env.ChunkIndex < 0 || env.ChunkIndex >= totalChunks {
+			return
+		}
 	}
 
 	if records[0].Persist {
@@ -431,11 +447,22 @@ func withoutLocalFilePaths(files []FileMeta) []FileMeta {
 
 func (m *Messenger) MarkMessageRead(msgID string) error {
 	account := m.account()
-	if data, err := m.store.GetMessage(msgID); err == nil {
-		var msg ChatMessage
-		if json.Unmarshal(data, &msg) == nil && msg.ChatID == SavedMessagesChatID {
-			return nil
-		}
+	data, err := m.store.GetMessage(msgID)
+	if err != nil {
+		return fmt.Errorf("read message for receipt: %w", err)
+	}
+	var msg ChatMessage
+	if err := json.Unmarshal(data, &msg); err != nil {
+		return err
+	}
+	if msg.ChatID == SavedMessagesChatID {
+		return m.store.AckNotification(msgID)
+	}
+	if _, err := m.store.GetGroupChat(msg.ChatID); err == nil {
+		// Muninn has no per-member read receipt for a shared group identity.
+		return m.store.AckNotification(msgID)
+	} else if !errors.Is(err, sql.ErrNoRows) {
+		return err
 	}
 	payload := fmt.Sprintf("muninn/read/v1\n%s", msgID)
 	sig := crypto.Sign(account.signPrivate, []byte(payload))

@@ -61,7 +61,7 @@ func (s *SQLiteStore) ExportReplicationSnapshot() (ReplicationSnapshot, error) {
 	if snapshot.PeerNames, err = readPeerNames(tx, 0, 1<<63-1); err != nil {
 		return ReplicationSnapshot{}, err
 	}
-	if snapshot.Groups, err = readReplicatedGroups(tx); err != nil {
+	if snapshot.Groups, err = readReplicatedGroups(tx, 0, 1<<63-1); err != nil {
 		return ReplicationSnapshot{}, err
 	}
 	if err := tx.Commit(); err != nil {
@@ -126,11 +126,11 @@ func readReplicatedPeers(tx *sql.Tx) ([]ReplicatedPeer, error) {
 	return result, rows.Err()
 }
 
-func readReplicatedGroups(tx *sql.Tx) ([]GroupChat, error) {
+func readReplicatedGroups(tx peerNameQuerier, since, until int64) ([]GroupChat, error) {
 	rows, err := tx.Query(`
 		SELECT uid, name, enc_private, enc_public, sign_private, sign_public, created_at
-		FROM group_chats
-		ORDER BY created_at, uid`)
+		FROM group_chats WHERE state_updated_at>=? AND state_updated_at<=?
+		ORDER BY created_at, uid`, since, until)
 	if err != nil {
 		return nil, fmt.Errorf("read replicated groups: %w", err)
 	}
@@ -150,7 +150,9 @@ func readReplicatedGroups(tx *sql.Tx) ([]GroupChat, error) {
 		); err != nil {
 			return nil, fmt.Errorf("scan replicated group: %w", err)
 		}
-		result = append(result, group)
+		if usableGroup(group) {
+			result = append(result, group)
+		}
 	}
 	return result, rows.Err()
 }
@@ -255,27 +257,9 @@ func importSnapshot(tx *sql.Tx, snapshot ReplicationSnapshot) error {
 	}
 
 	for _, group := range snapshot.Groups {
-		if _, err := tx.Exec(`
-			INSERT INTO group_chats (uid, name, enc_private, enc_public, sign_private, sign_public, created_at)
-			VALUES (?, ?, ?, ?, ?, ?, ?)
-			ON CONFLICT(uid) DO UPDATE SET
-				name = excluded.name,
-				enc_private = excluded.enc_private,
-				enc_public = excluded.enc_public,
-				sign_private = excluded.sign_private,
-				sign_public = excluded.sign_public,
-				created_at = excluded.created_at`,
-			group.UID,
-			group.Name,
-			group.EncPrivate,
-			group.EncPublic,
-			group.SignPrivate,
-			group.SignPublic,
-			group.CreatedAt,
-		); err != nil {
-			return fmt.Errorf("import group %s: %w", group.UID, err)
+		if err := mergeGroup(tx, group, importedAt); err != nil {
+			return fmt.Errorf("import group: %w", err)
 		}
 	}
-
 	return nil
 }
