@@ -21,17 +21,30 @@ func (m *Messenger) processPeerMessages() {
 	for {
 		select {
 		case msg := <-m.peerMessages:
+			// The authenticated RNS source is a device address, not a chat
+			// key. A temporary directory failure must not create a second
+			// conversation or prevent the encrypted copy from being received.
+			sender := m.findPeerByID(msg.From)
+			if sender == nil {
+				select {
+				case <-m.ctx.Done():
+					return
+				case <-time.After(100 * time.Millisecond):
+				}
+				sender = m.findPeerByID(msg.From)
+			}
+			if sender == nil || sender.SignatureKey == "" || sender.IsFake {
+				m.wakeRNS()
+				continue
+			}
+			if seen, _ := m.store.FindMessageById(msg.MsgID); seen {
+				continue
+			}
+			fromKey, fromLogin := sender.Key(), sender.Login
 			displayText := m.checkInviteText(msg.Text)
 			receivedAt := msg.Timestamp.UTC()
 			if msg.Timestamp.IsZero() {
 				receivedAt = time.Now().UTC()
-			}
-
-			fromKey := msg.From
-			fromLogin := strings.SplitN(msg.From, ":", 2)[0]
-			if p := m.findPeerByID(msg.From); p != nil {
-				fromKey = p.Key()
-				fromLogin = p.Login
 			}
 
 			cm := ChatMessage{

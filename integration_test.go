@@ -1372,7 +1372,7 @@ func testFirstMessageEstablishesRNS(t *testing.T, restart bool) {
 		t.Fatal("bob did not receive the first message after it established RNS")
 	}
 	if !alice.IsPeerConnected(bob.ID) || !bob.IsPeerConnected(alice.ID) {
-		t.Fatal("first message did not leave an open data channel between alice and bob")
+		t.Fatal("first message did not leave an open RNS Link between alice and bob")
 	}
 
 	if delivered.From != "alice" {

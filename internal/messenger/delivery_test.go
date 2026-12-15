@@ -284,3 +284,45 @@ func TestDeliveryInvalidSendNeedsAnObservableFailure(t *testing.T) {
 		t.Fatal("SendMessage reports success, but failed worker emits no event and keeps no retry entry")
 	}
 }
+
+func TestFirstRNSMessageNeverCreatesChatForDeviceAddress(t *testing.T) {
+	for _, recoverLookup := range []bool{false, true} {
+		t.Run(strconv.FormatBool(recoverLookup), func(t *testing.T) {
+			const endpoint = "0123456789abcdef0123456789abcdef"
+			var attempts atomic.Int32
+			srv := rnstest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if attempts.Add(1) == 1 || !recoverLookup {
+					w.WriteHeader(503)
+					return
+				}
+				_ = json.NewEncoder(w).Encode(muninn.Peer{ID: endpoint, Login: "alice", SignatureKey: "key"})
+			}))
+			defer srv.Close()
+			m := newDeliveryTestMessenger(t, srv.URL)
+			m.rnsWake = make(chan struct{}, 1)
+			m.peerMessages = make(chan protocol.ChatMessage, 1)
+			seen := m.SubscribeMessages()
+			m.startBackground(m.processPeerMessages)
+			defer func() { m.cancel(); m.backgroundWG.Wait() }()
+			m.peerMessages <- protocol.ChatMessage{From: endpoint, Text: "hello", MsgID: "first"}
+			select {
+			case msg := <-seen:
+				if !recoverLookup || msg.ChatID != "alice:key" {
+					t.Fatalf("incorrect direct delivery: %+v", msg)
+				}
+			case <-m.rnsWake:
+				if recoverLookup {
+					t.Fatal("failed to retry transient lookup")
+				}
+				if exists, _ := m.store.FindMessageById("first"); exists {
+					t.Fatal("unresolved direct message blocked the encrypted copy")
+				}
+			case <-time.After(2 * time.Second):
+				t.Fatal("no lookup result")
+			}
+			if len(m.GetMessages(endpoint)) > 0 {
+				t.Fatal("device address used as chat key")
+			}
+		})
+	}
+}
