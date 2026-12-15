@@ -156,7 +156,7 @@ func TestGetMessagesDescUsesHistoryIndexes(t *testing.T) {
 
 	args := append(messageHistoryArgs("group-uid"), 64, 0)
 	rows, err := s.db.Query(`EXPLAIN QUERY PLAN `+messageHistorySelect+`
-		ORDER BY created_at DESC
+		ORDER BY created_at DESC, message_uid DESC
 		LIMIT ? OFFSET ?`, args...)
 	if err != nil {
 		t.Fatalf("EXPLAIN QUERY PLAN: %v", err)
@@ -172,9 +172,11 @@ func TestGetMessagesDescUsesHistoryIndexes(t *testing.T) {
 			t.Fatalf("scan query plan: %v", err)
 		}
 		details = append(details, detail)
-		if strings.Contains(detail, "idx_messages_chat_id_created_at") ||
-			strings.Contains(detail, "idx_messages_login_created_at") {
+		if strings.Contains(detail, "idx_messages_chat_cursor") {
 			usesHistoryIndex = true
+		}
+		if strings.Contains(detail, "USE TEMP B-TREE") {
+			t.Fatalf("history query requires a sort: %v", details)
 		}
 		if strings.Contains(detail, "SCAN messages") {
 			t.Fatalf("history query performs a full table scan: %v", details)
