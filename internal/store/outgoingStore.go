@@ -54,15 +54,14 @@ func (s *SQLiteStore) queueOutgoing(msgID, login, sender, chatID string, data []
 
 func queueMessageChunks(tx *sql.Tx, chatID string, chunks []PendingChunk) error {
 	for _, c := range chunks {
+		if c.Persist || chatID == SavedMessagesChatID {
+			c.TTLSeconds = FileChunkTTLSeconds
+		}
 		if len(c.Data) == 0 || c.TTLSeconds <= 0 {
 			return fmt.Errorf("invalid outgoing chunk")
 		}
-		ttl := c.TTLSeconds
-		if chatID == SavedMessagesChatID {
-			ttl = 0 // Private attachments remain in SQLite until explicit cleanup.
-		}
 		if _, err := tx.Exec(`INSERT INTO chunks (file_id, chunk_index, data, created_at, ttl_seconds)
-			VALUES (?, ?, ?, ?, ?)`, c.FileID, c.ChunkIndex, c.Data, c.CreatedAt, ttl); err != nil {
+			VALUES (?, ?, ?, ?, ?)`, c.FileID, c.ChunkIndex, c.Data, c.CreatedAt, c.TTLSeconds); err != nil {
 			return err
 		}
 		if chatID == SavedMessagesChatID {

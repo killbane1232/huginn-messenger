@@ -16,7 +16,7 @@ func (m *Messenger) prepareSavedMessage(message ChatMessage, filePaths []string)
 	account := m.account()
 	outgoing := &outgoingMessage{message: message}
 	for _, path := range filePaths {
-		meta, chunks, err := m.prepareFileChunks(path, time.Now().UTC(), 1)
+		meta, chunks, err := m.prepareFileChunks(path, time.Now().UTC())
 		if err != nil {
 			return nil, err
 		}

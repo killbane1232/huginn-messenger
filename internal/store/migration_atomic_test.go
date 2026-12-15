@@ -121,7 +121,7 @@ func TestMigrationRepairsSkippedChunkAndStateSteps(t *testing.T) {
 	if err := runMigrations(db); err != nil {
 		t.Fatal(err)
 	}
-	migrationCount(t, db, "SELECT count(*) FROM chunks WHERE file_id='f' AND ttl_seconds=604800 AND data=x'01'", 1)
+	migrationCount(t, db, "SELECT count(*) FROM chunks WHERE file_id='f' AND ttl_seconds=31536000 AND data=x'01'", 1)
 	migrationCount(t, db, "SELECT count(*) FROM pragma_table_info('pending_chunks') WHERE name='ttl_seconds'", 1)
 	migrationCount(t, db, "SELECT count(*) FROM messages WHERE message_uid='msg' AND state_updated_at=123", 1)
 	migrationCount(t, db, "SELECT count(*) FROM sqlite_schema WHERE name='idx_messages_state_updated_at'", 1)

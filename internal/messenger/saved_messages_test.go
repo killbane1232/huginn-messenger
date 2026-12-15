@@ -147,15 +147,15 @@ func TestSavedAttachmentsStayPrivateAndSurviveSourceRemoval(t *testing.T) {
 		t.Fatal("saving attachment accessed network")
 	}
 	assertNoSavedDelivery(t, m)
-	if err := m.store.DeleteExpiredChunks(time.Now().Add(365 * 24 * time.Hour)); err != nil {
+	if err := m.store.DeleteExpiredChunks(time.Now().Add(364 * 24 * time.Hour)); err != nil {
 		t.Fatal(err)
 	}
 	req := protocol.ChunkGetRequest{FileID: file.FileID, ChunkIndex: 0}
-	if _, ok := m.handleChunkGet("stranger", req); ok {
+	if _, _, ok := m.handleChunkGet("stranger", req); ok {
 		t.Fatal("private attachment exposed to another account")
 	}
 	m.replicaPeers["own-device"] = true
-	if _, ok := m.handleChunkGet("own-device", req); !ok {
+	if _, ttl, ok := m.handleChunkGet("own-device", req); !ok || ttl > 31536000 || ttl < 31535940 {
 		t.Fatal("private chunk expired or unavailable to own device")
 	}
 
@@ -199,8 +199,23 @@ func TestSavedAttachmentsStayPrivateAndSurviveSourceRemoval(t *testing.T) {
 		t.Fatalf("replica did not reconstruct its own copy: %v", err)
 	}
 	assertNoSavedDelivery(t, replica)
-	if err := replica.store.DeleteChunks(file.FileID); err != nil {
-		t.Fatal(err)
+	for _, device := range []*Messenger{m, replica} {
+		if err := device.store.DeleteExpiredChunks(time.Now().Add(365 * 24 * time.Hour)); err != nil {
+			t.Fatal(err)
+		}
+		if data, ok := device.StoredChunkData(file.FileID, 0); ok || data != nil {
+			t.Fatal("expired private chunk still available")
+		}
+		if saved, err := device.store.IsSavedFile(file.FileID); err != nil || !saved {
+			t.Fatal("expiry removed private marker")
+		}
+		history := device.GetMessages(SavedMessagesChatID)
+		if len(history) != 1 || len(history[0].Files) != 1 {
+			t.Fatal("expiry removed saved history")
+		}
+		if got, err := os.ReadFile(history[0].Files[0].FilePath); err != nil || !bytes.Equal(got, contents) {
+			t.Fatal("expiry changed the downloaded file", err)
+		}
 	}
 	// No own peer available: missing chunks must not fall back to Muninn or
 	// third-party storage peers. A nil transport would also catch such a fallback.

@@ -78,7 +78,7 @@ func (m *Messenger) prepareOutgoingMessage(message ChatMessage, filePaths []stri
 	message.Files, message.SendError, message.TTLSeconds = nil, "", 0
 	outgoing := &outgoingMessage{peer: *peer, message: message}
 	for _, path := range filePaths {
-		meta, chunks, err := m.prepareFileChunks(path, queuedAt, ttl)
+		meta, chunks, err := m.prepareFileChunks(path, queuedAt)
 		if err != nil {
 			return nil, err
 		}
@@ -132,7 +132,7 @@ func (m *Messenger) publishOutgoing(msg ChatMessage) {
 	m.msgSubsMu.Unlock()
 }
 
-func (m *Messenger) prepareFileChunks(path string, created time.Time, ttl int) (*FileMeta, []store.PendingChunk, error) {
+func (m *Messenger) prepareFileChunks(path string, created time.Time) (*FileMeta, []store.PendingChunk, error) {
 	account := m.account()
 	data, err := os.ReadFile(path)
 	if err != nil {
@@ -147,7 +147,7 @@ func (m *Messenger) prepareFileChunks(path string, created time.Time, ttl int) (
 	if err != nil {
 		return nil, nil, err
 	}
-	chunks, err := m.pendingEnvelopes(envelopes, "", created, ttl, true)
+	chunks, err := m.pendingEnvelopes(envelopes, "", created, store.FileChunkTTLSeconds, true)
 	if err != nil {
 		return nil, nil, err
 	}

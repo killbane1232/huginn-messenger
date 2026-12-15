@@ -90,7 +90,11 @@ func TestFailedOutgoingPersistsAndRetriesWithoutDuplicates(t *testing.T) {
 				t.Fatalf("retry has no durable delivery payload: %v", err)
 			}
 			for _, part := range pending {
-				if part.TTLSeconds != 1234 || part.CreatedAt.Before(beforeRetry) {
+				want := 1234
+				if part.FileID != failed.MsgID {
+					want = 31536000
+				}
+				if part.TTLSeconds != want || part.CreatedAt.Before(beforeRetry) {
 					t.Fatalf("retry did not restart original TTL: %+v", part)
 				}
 			}

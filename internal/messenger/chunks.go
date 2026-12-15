@@ -13,6 +13,18 @@ import (
 	"github.com/killbane1232/huginn-messenger/internal/store"
 )
 
+// Older ChunkData replies omitted TTL and recipient metadata. The encrypted
+// envelope still distinguishes a message (ephemeral key) from a file.
+func legacyChunkTTL(recipient string, data []byte) int {
+	if recipient == "" {
+		env, err := chunk.UnmarshalEnvelope(data)
+		if err != nil || (env.EphemeralKey == "" && env.RecipientID == "") {
+			return store.FileChunkTTLSeconds
+		}
+	}
+	return 7 * 24 * 60 * 60
+}
+
 func (m *Messenger) handleChunkStore(peerID string, req protocol.ChunkStoreRequest) error {
 	account := m.account()
 	saved, err := m.store.IsSavedFile(req.FileID)
@@ -27,7 +39,7 @@ func (m *Messenger) handleChunkStore(peerID string, req protocol.ChunkStoreReque
 	}
 	ttl := req.TTLSeconds
 	if ttl <= 0 {
-		ttl = 604800
+		ttl = legacyChunkTTL(req.RecipientID, req.Data)
 	}
 	if err := m.store.StoreChunk(req.FileID, req.ChunkIndex, req.Data, ttl); err != nil {
 		return err
@@ -52,18 +64,18 @@ func (m *Messenger) handleChunkStore(peerID string, req protocol.ChunkStoreReque
 	return nil
 }
 
-func (m *Messenger) handleChunkGet(peerID string, req protocol.ChunkGetRequest) ([]byte, bool) {
+func (m *Messenger) handleChunkGet(peerID string, req protocol.ChunkGetRequest) ([]byte, int, bool) {
 	saved, err := m.store.IsSavedFile(req.FileID)
 	if err != nil || (saved && !m.isAuthorizedReplicaPeer(peerID)) {
-		return nil, false
+		return nil, 0, false
 	}
-	data, err := m.store.GetChunk(req.FileID, req.ChunkIndex)
+	data, ttl, err := m.store.GetChunkWithTTL(req.FileID, req.ChunkIndex)
 	if err != nil || data == nil {
 		log.Printf("chunk get err: %v %s %d", err, req.FileID, req.ChunkIndex)
-		return nil, false
+		return nil, 0, false
 	}
 	log.Printf("sent chunk: %s %d", req.FileID, req.ChunkIndex)
-	return data, true
+	return data, ttl, true
 }
 
 func (m *Messenger) pendingChunkLoop() {
@@ -307,7 +319,7 @@ func (m *Messenger) StoredChunkData(fileID string, chunkIndex int) ([]byte, bool
 }
 
 func (m *Messenger) InjectChunk(fileID string, chunkIndex int, data []byte) {
-	if err := m.store.StoreChunk(fileID, chunkIndex, data, 604800); err != nil {
+	if err := m.store.StoreChunk(fileID, chunkIndex, data, legacyChunkTTL("", data)); err != nil {
 		log.Printf("inject chunk: %v", err)
 	}
 	m.async.submit(func() {

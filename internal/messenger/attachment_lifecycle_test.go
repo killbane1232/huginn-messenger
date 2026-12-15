@@ -15,7 +15,7 @@ func attachmentFixture(t *testing.T, m *Messenger, chat, body string) (FileMeta,
 	if err := os.WriteFile(input, []byte(body), 0600); err != nil {
 		t.Fatal(err)
 	}
-	f, cc, err := m.prepareFileChunks(input, time.Now(), 600)
+	f, cc, err := m.prepareFileChunks(input, time.Now())
 	if err != nil {
 		t.Fatal(err)
 	}
