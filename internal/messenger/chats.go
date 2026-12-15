@@ -6,7 +6,16 @@ func (m *Messenger) DeleteChat(chatID string) error {
 	if chatID == SavedMessagesChatID {
 		return fmt.Errorf("saved messages chat cannot be deleted")
 	}
-	return m.store.DeleteChat(chatID)
+	m.downloadMu.Lock()
+	defer m.downloadMu.Unlock()
+	detached, err := m.store.DeleteChatWithDownloads(chatID)
+	if err != nil {
+		return err
+	}
+	for _, id := range detached {
+		m.cancelDownloadLocked(id)
+	}
+	return nil
 }
 
 func (m *Messenger) GetHiddenChatIDs() ([]string, error) {

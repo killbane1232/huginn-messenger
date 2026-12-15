@@ -245,41 +245,56 @@ func (m *Messenger) queueFileDownloads(messages []store.ReplicatedMessage, sourc
 		if err := json.Unmarshal(record.Data, &message); err != nil {
 			continue
 		}
-		senderID := record.Login
-		if message.From == sourceUsername || strings.HasPrefix(message.From, sourceUsername+":") {
-			senderID = account.Key
-		}
+		senderID := attachmentAuthor(message, record.Login, account.Key, sourceUsername)
 		for _, file := range message.Files {
 			if file.FileID == "" || file.TotalChunks <= 0 || file.FilePath != "" {
 				continue
 			}
-			file := file
-			preferredPeerID := file.SourcePeerID
-			if preferredPeerID == "" {
-				preferredPeerID = sourcePeerID
-			}
-			// Ordinary received files have no replication source. They still
-			// resume through the sender and Muninn's stored chunk locations.
-			m.pendingMu.Lock()
-			m.pendingFileDownloads[file.FileID] = &pendingFileDownload{
-				fileMeta:        file,
-				senderID:        senderID,
-				preferredPeerID: preferredPeerID,
-			}
-			m.pendingMu.Unlock()
-			m.async.trySubmit(func() {
-				m.processReceivedFileFromPeer(file, senderID, preferredPeerID)
-			})
+			m.queueAttachment(file, senderID, sourcePeerID)
 		}
+	}
+}
+
+func attachmentAuthor(message ChatMessage, legacyKey, ownKey, sourceUsername string) string {
+	if message.AuthorKey != "" {
+		return message.AuthorKey
+	}
+	// Before author_key, outgoing history stored the recipient in login.
+	if message.From == sourceUsername || strings.HasPrefix(message.From, sourceUsername+":") {
+		return ownKey
+	}
+	return legacyKey
+}
+
+func (m *Messenger) queueAttachment(file FileMeta, senderID, preferred string) {
+	if file.SourcePeerID != "" {
+		preferred = file.SourcePeerID
+	}
+	m.pendingMu.Lock()
+	if m.pendingFileDownloads == nil {
+		m.pendingFileDownloads = make(map[string]*pendingFileDownload)
+	}
+	m.pendingFileDownloads[file.FileID] = &pendingFileDownload{fileMeta: file, senderID: senderID, preferredPeerID: preferred}
+	m.pendingMu.Unlock()
+	// A full queue is safe: the periodic worker picks up pending entries.
+	if m.async != nil {
+		m.async.trySubmit(func() { m.processReceivedFileFromPeer(file, senderID, preferred) })
 	}
 }
 
 func (m *Messenger) resumeFileDownloads() {
 	account := m.account()
-	snapshot, err := m.store.ExportReplicationSnapshot()
-	if err != nil {
-		log.Printf("resume file downloads: %v", err)
-		return
+	after := ""
+	for m.ctx == nil || m.ctx.Err() == nil {
+		batch, err := m.store.IncompleteAttachments(after, 64)
+		if err != nil {
+			log.Printf("resume file downloads: %v", err)
+			return
+		}
+		m.queueFileDownloads(batch, "", account.Username)
+		if len(batch) < 64 {
+			return
+		}
+		after = batch[len(batch)-1].MessageUID
 	}
-	m.queueFileDownloads(snapshot.Messages, "", account.Username)
 }

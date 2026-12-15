@@ -7,7 +7,13 @@ import (
 	"time"
 )
 
+const downloadStateSQL = `SELECT d.file_id, d.first_seen_at, d.expires_at, d.completed_at, d.stopped_at, d.local_path, d.cancelled_at,
+ COALESCE(x.fingerprint,''), COALESCE(x.digest,'')
+ FROM file_downloads d LEFT JOIN download_details x USING(file_id) WHERE d.file_id=?`
+
 type FileDownloadState struct {
+	Fingerprint string
+	Digest      string
 	FileID      string
 	FirstSeenAt time.Time
 	ExpiresAt   time.Time
@@ -48,19 +54,13 @@ func (s *SQLiteStore) TrackFileDownload(fileID, filename string, totalChunks int
 		return FileDownloadState{}, fmt.Errorf("start file download %s: %w", fileID, err)
 	}
 
-	return readFileDownloadState(s.db.QueryRow(`
-		SELECT file_id, first_seen_at, expires_at, completed_at, stopped_at, local_path, cancelled_at
-		FROM file_downloads
-		WHERE file_id = ?`, fileID))
+	return readFileDownloadState(s.db.QueryRow(downloadStateSQL, fileID))
 }
 
 func (s *SQLiteStore) GetFileDownload(fileID string) (FileDownloadState, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return readFileDownloadState(s.db.QueryRow(`
-		SELECT file_id, first_seen_at, expires_at, completed_at, stopped_at, local_path, cancelled_at
-		FROM file_downloads
-		WHERE file_id = ?`, fileID))
+	return readFileDownloadState(s.db.QueryRow(downloadStateSQL, fileID))
 }
 
 func readFileDownloadState(row *sql.Row) (FileDownloadState, error) {
@@ -77,7 +77,7 @@ func readFileDownloadState(row *sql.Row) (FileDownloadState, error) {
 		&completedAt,
 		&stoppedAt,
 		&state.LocalPath,
-		&cancelledAt,
+		&cancelledAt, &state.Fingerprint, &state.Digest,
 	); err != nil {
 		return FileDownloadState{}, err
 	}
@@ -99,23 +99,33 @@ func readFileDownloadState(row *sql.Row) (FileDownloadState, error) {
 }
 
 func (s *SQLiteStore) MarkFileDownloadCompleted(fileID, localPath string, completedAt time.Time) error {
+	return s.CompleteDownload(fileID, localPath, completedAt, "", "")
+}
+
+// CompleteDownload records the path and its ownership in one transaction.
+// Empty proof is deliberately read-only, including all pre-migration paths.
+func (s *SQLiteStore) CompleteDownload(fileID, localPath string, completedAt time.Time, fingerprint, digest string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	result, err := s.db.Exec(`
-		UPDATE file_downloads
-		SET completed_at = ?, stopped_at = NULL, local_path = ?
-		WHERE file_id = ? AND cancelled_at IS NULL`,
-		completedAt.UTC().Unix(), localPath, fileID,
-	)
+	tx, err := s.db.Begin()
 	if err != nil {
-		return fmt.Errorf("complete file download %s: %w", fileID, err)
-	}
-	if rows, err := result.RowsAffected(); err != nil {
 		return err
-	} else if rows == 0 {
-		return fmt.Errorf("file download %s not found", fileID)
 	}
-	return nil
+	defer tx.Rollback()
+	result, err := tx.Exec(`UPDATE file_downloads SET completed_at=?, stopped_at=NULL,local_path=?
+ WHERE file_id=? AND cancelled_at IS NULL`, completedAt.Unix(), localPath, fileID)
+	if err != nil {
+		return err
+	}
+	if n, err := result.RowsAffected(); err != nil {
+		return err
+	} else if n != 1 {
+		return ErrDownloadNotActive
+	}
+	if _, err = tx.Exec(`INSERT OR REPLACE INTO download_details(file_id,fingerprint,digest) VALUES(?,?,?)`, fileID, fingerprint, digest); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 var ErrDownloadNotActive = errors.New("download is no longer active")
@@ -139,6 +149,7 @@ func (s *SQLiteStore) CancelFileDownload(fileID string, now time.Time) error {
 }
 
 type FileDownloadProgress struct {
+	Status         string `json:"status"`
 	FileID         string `json:"file_id"`
 	Filename       string `json:"filename"`
 	TotalChunks    int    `json:"total_chunks"`
@@ -168,6 +179,10 @@ func (s *SQLiteStore) ListActiveFileDownloads(now time.Time) ([]FileDownloadProg
 		var item FileDownloadProgress
 		if err := rows.Scan(&item.FileID, &item.Filename, &item.TotalChunks, &item.ReceivedChunks); err != nil {
 			return nil, err
+		}
+		item.Status = "downloading"
+		if item.ReceivedChunks == item.TotalChunks {
+			item.Status = "verifying"
 		}
 		result = append(result, item)
 	}

@@ -152,11 +152,17 @@ func (m *Messenger) groupRefreshLoop() {
 }
 
 func (m *Messenger) InviteToGroupChat(groupUID, memberID string) error {
+	_, err := m.InviteToGroupChatResult(groupUID, memberID)
+	return err
+}
+
+// Return the saved ID even for a rejected send. Never expose the payload
+// containing the invitation keys in a control channel response.
+func (m *Messenger) InviteToGroupChatResult(groupUID, memberID string) (string, error) {
 	gc, err := m.store.GetGroupChat(groupUID)
 	if err != nil {
-		return fmt.Errorf("group not found: %w", err)
+		return "", fmt.Errorf("group not found: %w", err)
 	}
-
 	inv := groupInvitePayload{
 		UID:         gc.UID,
 		Name:        gc.Name,
@@ -168,5 +174,12 @@ func (m *Messenger) InviteToGroupChat(groupUID, memberID string) error {
 	invData, _ := json.Marshal(inv)
 	inviteText := invitePrefix + string(invData)
 
-	return m.SendMessage(memberID, inviteText, nil, 604800)
+	msg, err := m.SendMessageResult(memberID, inviteText, nil, 604800, nil)
+	if err != nil {
+		return "", err
+	}
+	if msg.SendError != "" {
+		return msg.MsgID, fmt.Errorf("invitation %s: %s", msg.MsgID, msg.SendError)
+	}
+	return msg.MsgID, nil
 }

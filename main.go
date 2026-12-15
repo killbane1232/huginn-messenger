@@ -11,6 +11,19 @@ import (
 	"github.com/killbane1232/huginn-messenger/internal/muninn"
 )
 
+func cliOptions(cfg *config.Config) []messenger.MessengerOption {
+	opts := []messenger.MessengerOption{messenger.WithPeerFlag(muninn.PeerFlag(cfg.PeerFlag))}
+	if cfg.ChunkTTLSet {
+		opts = append(opts, messenger.WithChunkTTL(cfg.ChunkTTL))
+	} else {
+		opts = append(opts, messenger.WithDefaultChunkTTL(cfg.ChunkTTL))
+	}
+	if cfg.MuninnServers != nil {
+		opts = append(opts, messenger.WithMuninnServers(cfg.MuninnServers))
+	}
+	return append(opts, messenger.WithRNSConfig(cfg.RNSConfig))
+}
+
 func main() {
 	cfg := config.Parse()
 	if cfg == nil {
@@ -21,12 +34,7 @@ func main() {
 	if cfg.MuninnAddr != "" {
 		mc = muninn.NewClient(cfg.MuninnAddr)
 	}
-	opts := []messenger.MessengerOption{messenger.WithPeerFlag(muninn.PeerFlag(cfg.PeerFlag))}
-	if cfg.MuninnServers != nil {
-		opts = append(opts, messenger.WithMuninnServers(cfg.MuninnServers))
-	}
-	opts = append(opts, messenger.WithRNSConfig(cfg.RNSConfig))
-	m, err := messenger.New(cfg.Username, mc, cfg.DBPath, opts...)
+	m, err := messenger.New(cfg.Username, mc, cfg.DBPath, cliOptions(cfg)...)
 	if err != nil {
 		log.Fatalf("failed to create messenger: %v", err)
 	}

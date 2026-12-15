@@ -103,7 +103,7 @@ func TestCancelledDownloadCannotPublishFile(t *testing.T) {
 	if _, err := db.TrackFileDownload("file", "file.txt", 2, time.Now(), fileDownloadTTL); err != nil {
 		t.Fatal(err)
 	}
-	ctx, err := m.beginFileDownload("file")
+	ctx, _, err := m.beginFileDownload("file")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -117,7 +117,7 @@ func TestCancelledDownloadCannotPublishFile(t *testing.T) {
 	if err := os.WriteFile(path, []byte("existing file"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	if err := m.completeFileDownload(context.Background(), "file", path, []byte("late data")); err == nil {
+	if _, err := m.publishDownload(context.Background(), "file", filepath.Base(path), []byte("late data")); err == nil {
 		t.Fatal("cancelled download was published")
 	}
 	data, err := os.ReadFile(path)

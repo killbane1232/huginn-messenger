@@ -21,7 +21,7 @@ func TestStorageCleanupKeepsOriginalsAndRelayFiles(t *testing.T) {
 	original := filepath.Join(dir, "original.txt")
 	download := filepath.Join(dir, "download.txt")
 	unrelated := filepath.Join(dir, "unrelated.txt")
-	for _, path := range []string{original, download, unrelated} {
+	for _, path := range []string{original, unrelated} {
 		if err := os.WriteFile(path, []byte("contents"), 0600); err != nil {
 			t.Fatal(err)
 		}
@@ -40,13 +40,13 @@ func TestStorageCleanupKeepsOriginalsAndRelayFiles(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if err := db.MarkFileDownloadCompleted("received", download, time.Now()); err != nil {
+	if _, err := m.publishDownload(context.Background(), "received", filepath.Base(download), []byte("contents")); err != nil {
 		t.Fatal(err)
 	}
 	if err := db.MarkFileDownloadCompleted("relay", unrelated, time.Now()); err != nil {
 		t.Fatal(err)
 	}
-	ctx, err := m.beginFileDownload("partial")
+	ctx, _, err := m.beginFileDownload("partial")
 	if err != nil {
 		t.Fatal(err)
 	}

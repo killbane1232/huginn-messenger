@@ -3,8 +3,6 @@ package messenger
 import (
 	"context"
 	"crypto/ed25519"
-	"crypto/sha256"
-	"encoding/base64"
 	"errors"
 	"fmt"
 	"log"
@@ -100,6 +98,18 @@ type messengerOpts struct {
 	muninnServers    []string
 	muninnServersSet bool
 	peerFlag         muninn.PeerFlag
+	chunkTTL         string
+	defaultChunkTTL  string
+}
+
+// WithChunkTTL explicitly replaces the saved default, including when resetting to 1w.
+func WithChunkTTL(value string) MessengerOption {
+	return func(o *messengerOpts) { o.chunkTTL = value }
+}
+
+// WithDefaultChunkTTL supplies a file setting only when the database has no TTL.
+func WithDefaultChunkTTL(value string) MessengerOption {
+	return func(o *messengerOpts) { o.defaultChunkTTL = value }
 }
 
 func WithPeerFlag(flag muninn.PeerFlag) MessengerOption {
@@ -246,6 +256,23 @@ func New(username string, muninnClient *muninn.Client, dbPath string, opts ...Me
 		return nil, fmt.Errorf("load saved config: %w", cfgErr)
 	}
 
+	// A send-specific TTL overrides this persistent setting in prepareOutgoingMessage.
+	if o.chunkTTL != "" {
+		if !config.ValidChunkTTL(o.chunkTTL) {
+			return nil, fmt.Errorf("invalid chunk TTL: use 1d, 1w or 1m")
+		}
+		appCfg.ChunkTTL = o.chunkTTL
+	} else if appCfg.ChunkTTL == "" {
+		appCfg.ChunkTTL = o.defaultChunkTTL
+	}
+	if !config.ValidChunkTTL(appCfg.ChunkTTL) {
+		// Earlier versions accepted arbitrary strings and used a week for them.
+		if appCfg.ChunkTTL != "" {
+			log.Printf("messenger: invalid saved chunk TTL, using %s", config.DefaultChunkTTL)
+		}
+		appCfg.ChunkTTL = config.DefaultChunkTTL
+	}
+
 	// Legacy databases can contain an HTTP directory and HTTP alternatives.
 	// Never dial these endpoints or merge them into the new RNS configuration.
 	// Explicit user input is always validated, including the complete list.
@@ -325,9 +352,6 @@ func New(username string, muninnClient *muninn.Client, dbPath string, opts ...Me
 	}
 	appCfg.MuninnAddr = muninnClient.BaseURL()
 	appCfg.MuninnServers = muninnClient.OtherServers()
-	if appCfg.ChunkTTL == "" {
-		appCfg.ChunkTTL = "1w"
-	}
 	if appCfg.PeerFlag == "" {
 		appCfg.PeerFlag = "thin"
 	}
@@ -493,13 +517,20 @@ func (m *Messenger) processReceivedFileFromPeer(f FileMeta, senderID, preferredP
 	if !m.tryProcessMsg("file:" + f.FileID) {
 		return
 	}
-	defer m.releaseProcessMsg("file:" + f.FileID)
+	requested := false
+	defer func() {
+		m.releaseProcessMsg("file:" + f.FileID)
+		// An immediate response may have arrived while this pass held the lock.
+		if requested {
+			m.scheduleReadyFile(f.FileID)
+		}
+	}()
 	state, proceed := m.prepareFileDownload(f, senderID)
 	if !proceed {
 		m.endFileDownload(f.FileID)
 		return
 	}
-	ctx, err := m.beginFileDownload(f.FileID)
+	ctx, firstPass, err := m.beginFileDownload(f.FileID)
 	if err != nil {
 		return
 	}
@@ -509,7 +540,25 @@ func (m *Messenger) processReceivedFileFromPeer(f FileMeta, senderID, preferredP
 		return
 	}
 
+	// The local cache may also contain late or invalid indices.
+	for index := range chunkMap {
+		if index < 0 || index >= f.TotalChunks {
+			delete(chunkMap, index)
+		}
+	}
 	if len(chunkMap) < f.TotalChunks {
+		// A matching user file can supply a local copy without a network
+		// request, but the original must never become a managed download.
+		if len(chunkMap) == 0 && firstPass && f.Filename != "" {
+			candidate := filepath.Join(m.DownloadsDir(), downloadName(f.Filename))
+			if info, statErr := os.Lstat(candidate); statErr == nil && info.Mode().IsRegular() && info.Size() <= int64(f.TotalChunks)*chunk.ChunkSize {
+				if data, readErr := os.ReadFile(candidate); readErr == nil && chunk.ComputeHash(data) == f.FileHash {
+					m.finishFile(ctx, f, senderID, preferredPeerID, data)
+					return
+				}
+			}
+		}
+
 		saved, err := m.store.IsSavedFile(f.FileID)
 		if err != nil {
 			return
@@ -531,6 +580,9 @@ func (m *Messenger) processReceivedFileFromPeer(f FileMeta, senderID, preferredP
 			m.pendingMu.Unlock()
 			return
 		}
+		if m.pendingFileDownloads == nil {
+			m.pendingFileDownloads = make(map[string]*pendingFileDownload)
+		}
 		m.pendingFileDownloads[f.FileID] = &pendingFileDownload{
 			fileMeta:        f,
 			senderID:        senderID,
@@ -538,169 +590,121 @@ func (m *Messenger) processReceivedFileFromPeer(f FileMeta, senderID, preferredP
 		}
 		m.pendingMu.Unlock()
 		m.requestMissingFileChunks(ctx, f, chunkMap, senderID, preferredPeerID)
+		requested = ctx.Err() == nil
 		return
 	}
 
-	env0data, ok := chunkMap[0]
-	if !ok {
-		log.Printf("missing chunk 0 for file %s", f.FileID)
+	// The identity in the message is the signer's full key. No directory
+	// round trip is required to verify a known contact while offline.
+	senderSignKey := account.signPublic
+	if senderID != account.Key {
+		var sig string
+		if i := strings.LastIndexByte(senderID, ':'); i >= 0 {
+			sig = senderID[i+1:]
+		} else {
+			peer := m.findPeerByKeyWithContext(ctx, senderID)
+			if peer != nil {
+				sig = peer.SignatureKey
+			}
+		}
+		senderSignKey, err = crypto.DecodeKey(sig)
+	}
+	if err != nil || len(senderSignKey) != ed25519.PublicKeySize {
+		m.failFile(ctx, f, senderID, preferredPeerID, "sender", false)
 		return
 	}
-	env0, err := chunk.UnmarshalEnvelope(env0data)
-	if err != nil {
-		log.Printf("unmarshal envelope 0 for file %s: %v", f.FileID, err)
+	aesKey, err := crypto.DecodeKey(f.DecryptionKey)
+	if err != nil || len(aesKey) != 32 {
+		m.failFile(ctx, f, senderID, preferredPeerID, "key", false)
 		return
 	}
-
 	envelopes := make([]chunk.Envelope, f.TotalChunks)
-	envelopes[0] = env0
-	for i := 1; i < f.TotalChunks; i++ {
+	for i := range envelopes {
 		if ctx.Err() != nil {
 			return
 		}
-		data, ok := chunkMap[i]
-		if !ok {
-			log.Printf("missing chunk %d/%d for file %s", i, f.TotalChunks, f.FileID)
-			return
-		}
-		env, err := chunk.UnmarshalEnvelope(data)
-		if err != nil {
-			log.Printf("unmarshal envelope %d for file %s: %v", i, f.FileID, err)
+		env, err := chunk.UnmarshalEnvelope(chunkMap[i])
+		if err != nil || env.MessageID != f.FileID || env.ChunkIndex != i || env.TotalChunks != f.TotalChunks {
+			m.failFile(ctx, f, senderID, preferredPeerID, "corrupt", true)
 			return
 		}
 		envelopes[i] = env
 	}
-
-	senderSignKey := account.signPublic
-	if senderID != account.Key {
-		senderPeer := m.findPeerByKeyWithContext(ctx, senderID)
-		if senderPeer == nil {
-			log.Printf("sender %s not found for file %s", senderID, f.FileID)
-			return
-		}
-
-		var err error
-		senderSignKey, err = crypto.DecodeKey(senderPeer.SignatureKey)
-		if err != nil {
-			log.Printf("decode sender sign key for file %s: %v", f.FileID, err)
-			return
-		}
-	}
-
-	aesKey, err := crypto.DecodeKey(f.DecryptionKey)
-	if err != nil {
-		log.Printf("decode decryption key for file %s: %v", f.FileID, err)
-		return
-	}
-
 	plaintext, err := chunk.AssembleAndDecryptFile(envelopes, aesKey, senderSignKey)
+	if err != nil || chunk.ComputeHash(plaintext) != f.FileHash {
+		m.failFile(ctx, f, senderID, preferredPeerID, "corrupt", true)
+		return
+	}
+	m.finishFile(ctx, f, senderID, preferredPeerID, plaintext)
+}
+
+func (m *Messenger) finishFile(ctx context.Context, f FileMeta, senderID, preferred string, data []byte) {
+	path, err := m.publishDownload(ctx, f.FileID, f.Filename, data)
 	if err != nil {
-		log.Printf("assemble/decrypt file %s: %v", f.FileID, err)
+		if ctx.Err() == nil && !errors.Is(err, store.ErrDownloadNotActive) {
+			m.failFile(ctx, f, senderID, preferred, "write", false)
+		}
 		return
 	}
-
-	actualHash := sha256.Sum256(plaintext)
-	actualHashB64 := base64.StdEncoding.EncodeToString(actualHash[:])
-	if actualHashB64 != f.FileHash {
-		log.Printf("file %s hash mismatch: got %s, expected %s", f.FileID, actualHashB64, f.FileHash)
-		return
-	}
-
-	outputName := f.Filename
-	if outputName == "" {
-		outputName = f.FileID
-	}
-	fp := filepath.Join(m.downloadsDir, outputName)
-	if err := m.completeFileDownload(ctx, f.FileID, fp, plaintext); err != nil {
-		log.Printf("save file %s: %v", fp, err)
-		return
-	}
-	log.Printf("file saved: %s (%d bytes)", fp, len(plaintext))
-
 	m.endFileDownload(f.FileID)
 	m.removePendingFileDownload(f.FileID)
+	m.notifyFileReady(FileReadyEvent{FileID: f.FileID, FilePath: path, Filename: f.Filename, SenderID: senderID})
+}
 
-	m.notifyFileReady(FileReadyEvent{
-		FileID:   f.FileID,
-		FilePath: fp,
-		Filename: f.Filename,
-		SenderID: senderID,
-	})
+func (m *Messenger) failFile(ctx context.Context, f FileMeta, senderID, preferred, reason string, corrupt bool) {
+	m.downloadMu.Lock()
+	defer m.downloadMu.Unlock()
+	if ctx.Err() != nil {
+		return
+	}
+	retry, err := m.store.FailDownload(f.FileID, reason, corrupt, time.Now())
+	if err != nil {
+		log.Printf("record download failure: %v", err)
+		return
+	}
+	if !retry {
+		m.cancelDownloadLocked(f.FileID)
+		return
+	}
+	// The next regular pass fetches a fresh copy. Do not retry recursively
+	// from a network callback or spin on an unavailable sender.
+	m.pendingMu.Lock()
+	if m.pendingFileDownloads == nil {
+		m.pendingFileDownloads = make(map[string]*pendingFileDownload)
+	}
+	m.pendingFileDownloads[f.FileID] = &pendingFileDownload{fileMeta: f, senderID: senderID, preferredPeerID: preferred}
+	m.pendingMu.Unlock()
 }
 
 func (m *Messenger) prepareFileDownload(f FileMeta, senderID string) (store.FileDownloadState, bool) {
 	state, err := m.store.TrackFileDownload(f.FileID, f.Filename, f.TotalChunks, time.Now(), fileDownloadTTL)
 	if err != nil {
-		log.Printf("track file download %s: %v", f.FileID, err)
-		return store.FileDownloadState{}, false
-	}
-	if state.CancelledAt != nil {
-		m.removePendingFileDownload(f.FileID)
+		log.Printf("track file download: %v", err)
 		return state, false
 	}
-
-	if state.CompletedAt != nil {
-		if fileMatchesMeta(state.LocalPath, f.FileHash, false) {
-			m.removePendingFileDownload(f.FileID)
-			m.notifyFileReady(FileReadyEvent{
-				FileID:   f.FileID,
-				FilePath: state.LocalPath,
-				Filename: f.Filename,
-				SenderID: senderID,
-			})
-			return state, false
-		}
-		if err := m.store.ResetFileDownloadCompletion(f.FileID); err != nil {
-			log.Printf("reset missing completed file %s: %v", f.FileID, err)
-			return state, false
-		}
-		state.CompletedAt = nil
-		state.LocalPath = ""
-	}
-
-	outputName := f.Filename
-	if outputName == "" {
-		outputName = f.FileID
-	}
-	candidate := filepath.Join(m.downloadsDir, outputName)
-	if fileMatchesMeta(candidate, f.FileHash, true) {
-		if err := m.store.MarkFileDownloadCompleted(f.FileID, candidate, time.Now()); err != nil {
-			log.Printf("persist existing completed file %s: %v", f.FileID, err)
-			return state, false
-		}
-		state.CompletedAt = new(time.Time)
-		*state.CompletedAt = time.Now()
-		state.LocalPath = candidate
-		m.removePendingFileDownload(f.FileID)
-		m.notifyFileReady(FileReadyEvent{
-			FileID:   f.FileID,
-			FilePath: candidate,
-			Filename: f.Filename,
-			SenderID: senderID,
-		})
-		return state, false
-	}
-
-	if state.StoppedAt != nil {
+	if state.CancelledAt != nil || state.StoppedAt != nil || state.CompletedAt != nil || f.TotalChunks <= 0 {
 		m.removePendingFileDownload(f.FileID)
 		return state, false
 	}
 	return state, true
 }
 
-func fileMatchesMeta(path, expectedHash string, requireHash bool) bool {
-	if path == "" || (requireHash && expectedHash == "") {
-		return false
+func (m *Messenger) scheduleReadyFile(id string) {
+	if m.async == nil {
+		return
 	}
-	data, err := os.ReadFile(path)
-	if err != nil {
-		return false
+	m.pendingMu.Lock()
+	pd := m.pendingFileDownloads[id]
+	m.pendingMu.Unlock()
+	if pd == nil || pd.fileMeta.TotalChunks <= 0 {
+		return
 	}
-	if expectedHash == "" {
-		return true
+	m.processingMu.Lock()
+	busy := m.processingMsg["file:"+id]
+	m.processingMu.Unlock()
+	if !busy && m.store.HasFileChunks(id, pd.fileMeta.TotalChunks) {
+		m.async.trySubmit(func() { m.processReceivedFileFromPeer(pd.fileMeta, pd.senderID, pd.preferredPeerID) })
 	}
-	digest := sha256.Sum256(data)
-	return base64.StdEncoding.EncodeToString(digest[:]) == expectedHash
 }
 
 func (m *Messenger) removePendingFileDownload(fileID string) {
@@ -773,10 +777,14 @@ func (m *Messenger) notifyFileReady(evt FileReadyEvent) {
 }
 
 func (m *Messenger) DownloadsDir() string {
+	m.configMu.RLock()
+	defer m.configMu.RUnlock()
 	return m.downloadsDir
 }
 
 func (m *Messenger) SetDownloadsDir(dir string) {
+	m.configMu.Lock()
+	defer m.configMu.Unlock()
 	m.downloadsDir = dir
 }
 

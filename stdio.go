@@ -40,7 +40,13 @@ func serveStdio(m *messenger.Messenger, input io.Reader, output io.Writer) error
 				var msg *messenger.ChatMessage
 				msg, err = m.SendMessageWithOptions(req.To, req.Text, req.Files, req.TTL, req.MessageOptions)
 				if err == nil {
-					result = map[string]any{"status": "queued", "message_id": msg.MsgID, "message": msg}
+					reply := map[string]any{"status": "queued", "message_id": msg.MsgID, "message": msg}
+					if msg.SendError != "" {
+						reply["status"] = "failed"
+						reply["send_error"] = msg.SendError
+						err = fmt.Errorf("send %s: %s", msg.MsgID, msg.SendError)
+					}
+					result = reply
 				}
 			case "edit":
 				result, err = m.EditMessage(req.Edit)
@@ -53,7 +59,11 @@ func serveStdio(m *messenger.Messenger, input io.Reader, output io.Writer) error
 			case "group-create":
 				result, err = m.CreateGroupChat(req.Text)
 			case "group-invite":
-				err = m.InviteToGroupChat(req.Group, req.To)
+				var id string
+				id, err = m.InviteToGroupChatResult(req.Group, req.To)
+				if id != "" {
+					result = inviteReply(id, err)
+				}
 			default:
 				err = fmt.Errorf("unknown operation %q", req.Op)
 			}
@@ -67,4 +77,13 @@ func serveStdio(m *messenger.Messenger, input io.Reader, output io.Writer) error
 		}
 	}
 	return scanner.Err()
+}
+
+func inviteReply(id string, err error) map[string]string {
+	result := map[string]string{"message_id": id, "status": "ok"}
+	if err != nil {
+		result["error"] = err.Error()
+		result["status"] = "failed"
+	}
+	return result
 }

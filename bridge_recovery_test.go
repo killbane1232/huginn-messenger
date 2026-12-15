@@ -17,7 +17,7 @@ func TestRecreatedFrontendReclaimsOnlyItsRNSCore(t *testing.T) {
 	}
 	dbPath := filepath.Join(root, "huginn.db")
 	const destination = "rns://0123456789abcdef0123456789abcdef"
-	old := createMessenger("original", destination, dbPath, "1w", "", nil, configPath)
+	old := createMessenger("original", destination, dbPath, "1m", "", nil, configPath)
 	if old <= 0 {
 		t.Fatalf("initial core: %d", old)
 	}
@@ -48,6 +48,9 @@ func TestRecreatedFrontendReclaimsOnlyItsRNSCore(t *testing.T) {
 		t.Fatal("old handle still owns a core")
 	}
 	current := getInstance(int64(replacement))
+	if current.m.Config().ChunkTTL != "1m" {
+		t.Fatal("frontend default overwrote the saved attachment TTL")
+	}
 	if current.m.ID != identity || current.cfg.Username != "original" {
 		t.Fatalf("account changed on recovery: %s %s", current.m.ID, current.cfg.Username)
 	}
