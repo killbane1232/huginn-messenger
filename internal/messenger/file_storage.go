@@ -13,24 +13,40 @@ func (m *Messenger) GetPersonalFileStorage() ([]store.FileStorage, error) {
 	if err != nil {
 		return nil, err
 	}
+	// A forwarded download may itself be the source for a later send
+	// or retry. Protect that source just like any other outgoing original.
+	originals := make(map[string]bool)
+	for _, item := range items {
+		if item.OriginalPath != "" {
+			if info, e := os.Stat(item.OriginalPath); e == nil {
+				originals[fileIdentity(info)] = true
+			}
+		}
+	}
 	for i := range items {
 		item := &items[i]
-		if item.LocalPath == "" {
-			continue
+		switch {
+		case item.LocalPath != "":
+			info, err := os.Lstat(item.LocalPath)
+			if err != nil || !downloadMatches(item.LocalPath, info, item.Fingerprint, item.Digest) {
+				item.LocalPath = ""
+				item.Status = "unavailable"
+			} else {
+				item.DownloadBytes = info.Size()
+				item.CanDelete = item.Fingerprint != "" && item.Digest != "" && !originals[item.Fingerprint]
+				if !item.CanDelete {
+					item.Status = "original"
+				}
+			}
+		case item.OriginalPath != "":
+			if info, err := os.Stat(item.OriginalPath); err == nil && info.Mode().IsRegular() {
+				item.Status = "original"
+			} else {
+				item.Status = "unavailable"
+			}
 		}
-		info, err := os.Lstat(item.LocalPath)
-		if os.IsNotExist(err) {
-			item.LocalPath = ""
-			continue
-		}
-		if err != nil {
-			return nil, err
-		}
-		if !info.Mode().IsRegular() {
-			item.LocalPath = ""
-			continue
-		}
-		item.DownloadBytes = info.Size()
+		item.CanRetry = item.Referenced && item.OriginalPath == "" && item.TotalChunks > 0 &&
+			item.Status != "ready" && item.Status != "original" && item.Status != "downloading" && item.Status != "verifying"
 	}
 	return items, nil
 }
@@ -56,45 +72,38 @@ func (m *Messenger) ClearPersonalFileChunks(ids []string) error {
 func (m *Messenger) DeletePersonalDownloads(ids []string) error {
 	m.downloadMu.Lock()
 	defer m.downloadMu.Unlock()
-	items, err := m.store.ListPersonalFileStorage()
+	items, err := m.GetPersonalFileStorage()
 	if err != nil {
 		return err
 	}
-	allowed := make(map[string]string)
+	allowed := make(map[string]store.FileStorage)
 	for _, item := range items {
-		if item.LocalPath != "" {
-			allowed[item.FileID] = item.LocalPath
+		if item.CanDelete {
+			allowed[item.FileID] = item
 		}
 	}
 	if len(ids) == 0 {
 		return fmt.Errorf("select at least one file")
 	}
+	// Check all proofs before deleting any file in a mixed selection.
+	selected := make(map[string]store.FileStorage)
 	for _, id := range ids {
-		if path := allowed[id]; path == "" || !filepath.IsAbs(path) {
-			return fmt.Errorf("file is not a downloaded attachment")
+		item, ok := allowed[id]
+		if !ok || !filepath.IsAbs(item.LocalPath) || !fileMatchesMeta(item.LocalPath, item.Digest) {
+			return fmt.Errorf("file is not an unchanged download")
 		}
+		selected[id] = item
 	}
-	for _, id := range ids {
-		path := allowed[id]
-		info, err := os.Lstat(path)
-		if err != nil && !os.IsNotExist(err) {
+	for id, item := range selected {
+		info, err := os.Lstat(item.LocalPath)
+		if err != nil || !info.Mode().IsRegular() || fileIdentity(info) != item.Fingerprint {
+			return fmt.Errorf("download was replaced")
+		}
+		if err = os.Remove(item.LocalPath); err != nil {
 			return err
 		}
-		if err == nil {
-			if !info.Mode().IsRegular() {
-				return fmt.Errorf("download is not a regular file")
-			}
-			if err := os.Remove(path); err != nil {
-				return err
-			}
-		}
-		// Multiple attachments may refer to the same downloaded path.
-		for other, otherPath := range allowed {
-			if otherPath == path {
-				if err := m.store.ForgetDownloadedFile(other); err != nil {
-					return err
-				}
-			}
+		if err = m.store.ForgetDownloadedFile(id); err != nil {
+			return err
 		}
 	}
 	return nil

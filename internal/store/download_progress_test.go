@@ -48,7 +48,7 @@ func TestActiveDownloadsPersistProgressAndCancellation(t *testing.T) {
 	if err != nil || len(items) != 1 {
 		t.Fatalf("active downloads: %+v, %v", items, err)
 	}
-	if items[0] != (FileDownloadProgress{FileID: "active", Filename: "active.txt", TotalChunks: 4, ReceivedChunks: 2}) {
+	if items[0] != (FileDownloadProgress{Status: "downloading", FileID: "active", Filename: "active.txt", TotalChunks: 4, ReceivedChunks: 2}) {
 		t.Fatalf("incorrect progress: %+v", items[0])
 	}
 	if err := db.StoreChunk("active", 1, []byte("next"), 604800); err != nil {

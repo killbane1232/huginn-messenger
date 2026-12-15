@@ -41,7 +41,7 @@ var (
 	nextID      int64 = 1
 	// Reticulum has process-wide state. A recreated Flutter engine must finish
 	// retiring its old database owner before a new core can acquire that state.
-	instanceLifecycleMu sync.Mutex
+	instanceLifecycleMu sync.RWMutex
 )
 
 func getInstance(handle int64) *instance {
@@ -106,9 +106,7 @@ func createMessengerOwned(replaceExisting bool, goUser, goMuninn, goDB, goTTL, r
 	if goDB == "" {
 		goDB = "huginn.db"
 	}
-	if goTTL == "" {
-		goTTL = "1w"
-	}
+
 	peerFlag, ok := parsePeerFlag(requestedPeerFlag)
 	if !ok {
 		return -3
@@ -190,7 +188,9 @@ func createMessengerOwned(replaceExisting bool, goUser, goMuninn, goDB, goTTL, r
 		cfg.PeerID = storedCfg.PeerID
 	}
 	cfg.DBPath = goDB
-	if goTTL != "" && goTTL != "1w" {
+	// Older clients always supply the factory default on startup, even
+	// when reopening an existing profile. SaveConfig handles explicit edits.
+	if goTTL != "" && goTTL != config.DefaultChunkTTL {
 		cfg.ChunkTTL = goTTL
 	}
 	if requestedPeerFlag != "" {
@@ -447,13 +447,15 @@ func messenger_get_messages_paginated(handle C.long, peerID *C.char, limit, offs
 //
 //export messenger_send_message
 func messenger_send_message(handle C.long, to, text *C.char, ttl C.int) *C.char {
+	instanceLifecycleMu.RLock()
+	defer instanceLifecycleMu.RUnlock()
 	inst := getInstance(int64(handle))
 	if inst == nil {
 		return errorJSON("invalid handle")
 	}
 	ttlSeconds := int(ttl)
 	if ttlSeconds <= 0 {
-		ttlSeconds = config.ChunkTTLSeconds(inst.cfg.ChunkTTL)
+		ttlSeconds = config.ChunkTTLSeconds(inst.m.Config().ChunkTTL)
 	}
 	msg, err := inst.m.SendMessageResult(C.GoString(to), C.GoString(text), nil, ttlSeconds, nil)
 	if err != nil {
@@ -464,6 +466,9 @@ func messenger_send_message(handle C.long, to, text *C.char, ttl C.int) *C.char 
 
 //export messenger_send_message_json
 func messenger_send_message_json(handle C.long, request *C.char) *C.char {
+	// Dart can be preparing files on a worker isolate during a profile switch.
+	instanceLifecycleMu.RLock()
+	defer instanceLifecycleMu.RUnlock()
 	inst := getInstance(int64(handle))
 	if inst == nil {
 		return errorJSON("invalid handle")
@@ -482,7 +487,7 @@ func messenger_send_message_json(handle C.long, request *C.char) *C.char {
 		return errorJSON("invalid message")
 	}
 	if req.TTL == 0 {
-		req.TTL = config.ChunkTTLSeconds(inst.cfg.ChunkTTL)
+		req.TTL = config.ChunkTTLSeconds(inst.m.Config().ChunkTTL)
 	}
 	msg, err := inst.m.SendMessageWithOptions(req.ChatID, req.Text, req.Files, req.TTL, req.MessageOptions)
 	if err != nil {
@@ -492,7 +497,12 @@ func messenger_send_message_json(handle C.long, request *C.char) *C.char {
 }
 
 func messageResultJSON(msg *messenger.ChatMessage) *C.char {
-	data, _ := json.Marshal(map[string]any{"status": "ok", "message_id": msg.MsgID, "message": msg})
+	result := map[string]any{"status": "ok", "message_id": msg.MsgID, "message": msg}
+	if msg.SendError != "" {
+		result["status"] = "failed"
+		result["send_error"] = msg.SendError
+	}
+	data, _ := json.Marshal(result)
 	return C.CString(string(data))
 }
 
@@ -523,7 +533,7 @@ func messenger_send_callback_json(handle C.long, request *C.char) *C.char {
 	if err := json.Unmarshal([]byte(C.GoString(request)), &req); err != nil {
 		return errorJSON("invalid callback JSON")
 	}
-	if err := inst.m.SendCallbackRequest(req, config.ChunkTTLSeconds(inst.cfg.ChunkTTL)); err != nil {
+	if err := inst.m.SendCallbackRequest(req, config.ChunkTTLSeconds(inst.m.Config().ChunkTTL)); err != nil {
 		return errorJSON(err.Error())
 	}
 	return okJSON()
@@ -535,7 +545,7 @@ func messenger_send_callback(handle C.long, messageID *C.char, row, column C.int
 	if inst == nil {
 		return errorJSON("invalid handle")
 	}
-	if err := inst.m.SendCallback(C.GoString(messageID), int(row), int(column), config.ChunkTTLSeconds(inst.cfg.ChunkTTL)); err != nil {
+	if err := inst.m.SendCallback(C.GoString(messageID), int(row), int(column), config.ChunkTTLSeconds(inst.m.Config().ChunkTTL)); err != nil {
 		return errorJSON(err.Error())
 	}
 	return okJSON()
@@ -546,13 +556,16 @@ func messenger_send_callback(handle C.long, messageID *C.char, row, column C.int
 //
 //export messenger_send_file
 func messenger_send_file(handle C.long, to, text, filePath *C.char, ttl C.int) *C.char {
+	// Dart can be preparing files on a worker isolate during a profile switch.
+	instanceLifecycleMu.RLock()
+	defer instanceLifecycleMu.RUnlock()
 	inst := getInstance(int64(handle))
 	if inst == nil {
 		return errorJSON("invalid handle")
 	}
 	ttlSeconds := int(ttl)
 	if ttlSeconds <= 0 {
-		ttlSeconds = config.ChunkTTLSeconds(inst.cfg.ChunkTTL)
+		ttlSeconds = config.ChunkTTLSeconds(inst.m.Config().ChunkTTL)
 	}
 	msg, err := inst.m.SendMessageResult(C.GoString(to), C.GoString(text), []string{C.GoString(filePath)}, ttlSeconds, nil)
 	if err != nil {
@@ -563,6 +576,9 @@ func messenger_send_file(handle C.long, to, text, filePath *C.char, ttl C.int) *
 
 //export messenger_retry_message
 func messenger_retry_message(handle C.long, msgID *C.char) *C.char {
+	// Dart can be preparing files on a worker isolate during a profile switch.
+	instanceLifecycleMu.RLock()
+	defer instanceLifecycleMu.RUnlock()
 	inst := getInstance(int64(handle))
 	if inst == nil {
 		return errorJSON("invalid handle")
@@ -642,7 +658,6 @@ func messenger_save_config(handle C.long, jsonConfig *C.char) *C.char {
 	if err := inst.m.SaveConfig(cfg); err != nil {
 		return errorJSON("failed to save: " + err.Error())
 	}
-	inst.cfg = inst.m.Config()
 	return okJSON()
 }
 
@@ -747,10 +762,9 @@ func messenger_invite_to_group(handle C.long, groupUID, userID *C.char) *C.char 
 	if inst == nil {
 		return errorJSON("invalid handle")
 	}
-	if err := inst.m.InviteToGroupChat(C.GoString(groupUID), C.GoString(userID)); err != nil {
-		return errorJSON(err.Error())
-	}
-	return okJSON()
+	id, err := inst.m.InviteToGroupChatResult(C.GoString(groupUID), C.GoString(userID))
+	data, _ := json.Marshal(inviteReply(id, err))
+	return C.CString(string(data))
 }
 
 //export messenger_mark_read
@@ -818,6 +832,20 @@ func messenger_cancel_file_download(handle C.long, fileID *C.char) *C.char {
 	return okJSON()
 }
 
+//export messenger_retry_file_download
+func messenger_retry_file_download(handle C.long, fileID *C.char) *C.char {
+	instanceLifecycleMu.RLock()
+	defer instanceLifecycleMu.RUnlock()
+	inst := getInstance(int64(handle))
+	if inst == nil {
+		return errorJSON("invalid handle")
+	}
+	if err := inst.m.RetryFileDownload(C.GoString(fileID)); err != nil {
+		return errorJSON(err.Error())
+	}
+	return okJSON()
+}
+
 //export messenger_set_downloads_dir
 func messenger_set_downloads_dir(handle C.long, dir *C.char) *C.char {
 	inst := getInstance(int64(handle))
@@ -850,7 +878,7 @@ func messenger_get_file_path(handle C.long, fileID *C.char) *C.char {
 	if inst == nil {
 		return C.CString("")
 	}
-	return C.CString(inst.m.DownloadsDir() + "/" + C.GoString(fileID))
+	return C.CString(inst.m.DownloadedFilePath(C.GoString(fileID)))
 }
 
 //export messenger_is_peer_online

@@ -5,14 +5,13 @@ import (
 	"encoding/json"
 	"fmt"
 	"log"
-	"os"
 	"strings"
 	"time"
 
 	"github.com/killbane1232/huginn-messenger/internal/chunk"
 	"github.com/killbane1232/huginn-messenger/internal/crypto"
 	"github.com/killbane1232/huginn-messenger/internal/muninn"
-	//"runtime/debug"
+	"github.com/killbane1232/huginn-messenger/internal/store"
 )
 
 const peerConnectTimeout = 5 * time.Second
@@ -377,10 +376,6 @@ func (m *Messenger) collectAndProcessMessage(msgID string, records []muninn.Chun
 	}
 	displayText := m.checkInviteText(payload.Text)
 
-	for _, f := range payload.Files {
-		m.processReceivedFile(f, records[0].SenderID)
-	}
-
 	decryptedMsg := ChatMessage{
 		AuthorKey: senderPeer.Key(), Revision: payload.Revision, RevisionID: payload.RevisionID, EditedAt: payload.EditedAt,
 		From:            senderPeer.Login,
@@ -413,6 +408,10 @@ func (m *Messenger) collectAndProcessMessage(msgID string, records []muninn.Chun
 	}
 	m.msgSubsMu.Unlock()
 
+	// Publish the durable text before the first storage or directory request.
+	if len(decryptedMsg.Files) > 0 {
+		m.queueFileDownloads([]store.ReplicatedMessage{{Login: senderPeer.Key(), Data: jsonData}}, "", account.Username)
+	}
 	log.Printf("message %s delivered from %s", msgID, records[0].SenderID)
 	return
 }
@@ -490,13 +489,7 @@ func (m *Messenger) restoreDownloadedFilePaths(msg *ChatMessage) {
 		if file.FilePath != "" {
 			continue // Keep the original path of outgoing attachments.
 		}
-		state, err := m.store.GetFileDownload(file.FileID)
-		if err != nil || state.CompletedAt == nil || state.LocalPath == "" {
-			continue
-		}
-		if info, err := os.Stat(state.LocalPath); err == nil && info.Mode().IsRegular() {
-			file.FilePath = state.LocalPath
-		}
+		file.FilePath = m.DownloadedFilePath(file.FileID)
 	}
 }
 

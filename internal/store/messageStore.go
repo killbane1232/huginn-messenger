@@ -86,6 +86,7 @@ func (s *SQLiteStore) SaveMessage(msg_uid string, login string, senderLogin stri
 		SELECT message_uid FROM messages WHERE message_uid = ?
 		AND CASE WHEN json_valid(data) THEN
 		  COALESCE(json_extract(data, '$.hidden'), 0) = 0 AND json_extract(data, '$.callback_query') IS NULL
+ AND COALESCE(json_extract(data, '$.send_error'), '') = ''
 		ELSE 1 END`, msg_uid); err != nil {
 		return err
 	}

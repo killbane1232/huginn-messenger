@@ -234,8 +234,8 @@ func TestExistingFileCompletesDownloadBeforeNetworkRequest(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GetFileDownload: %v", err)
 	}
-	if state.CompletedAt == nil || state.LocalPath != path {
-		t.Fatalf("download state = %+v, want completed path %q", state, path)
+	if data, err := os.ReadFile(state.LocalPath); state.CompletedAt == nil || state.LocalPath == path || err != nil || !bytes.Equal(data, contents) {
+		t.Fatalf("matching original must remain separate from download: %+v, %v", state, err)
 	}
 	if _, pending := m.pendingFileDownloads["file-ready"]; pending {
 		t.Fatal("completed file remains pending")

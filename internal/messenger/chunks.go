@@ -48,12 +48,7 @@ func (m *Messenger) handleChunkStore(peerID string, req protocol.ChunkStoreReque
 			report()
 		}
 	}
-	m.pendingMu.Lock()
-	_, waitingForFile := m.pendingFileDownloads[req.FileID]
-	m.pendingMu.Unlock()
-	if waitingForFile && m.async != nil {
-		m.async.trySubmit(m.checkPendingFileDownloads)
-	}
+	m.scheduleReadyFile(req.FileID)
 	return nil
 }
 
@@ -317,7 +312,7 @@ func (m *Messenger) InjectChunk(fileID string, chunkIndex int, data []byte) {
 	}
 	m.async.submit(func() {
 		m.checkPendingMessages()
-		m.checkPendingFileDownloads()
+		m.scheduleReadyFile(fileID)
 	})
 }
 

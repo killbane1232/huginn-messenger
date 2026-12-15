@@ -19,10 +19,14 @@ type Config struct {
 	PeerID        string   `json:"peer_id,omitempty"`
 	DBPath        string   `json:"-"`
 	ChunkTTL      string   `json:"chunk_ttl"`
+	ChunkTTLSet   bool     `json:"-"` // The CLI flag was supplied, even if its value is 1w.
 	PeerFlag      string   `json:"peer_flag"`
 }
 
-const configPath = "config.conf"
+const (
+	configPath      = "config.conf"
+	DefaultChunkTTL = "1w"
+)
 
 // File settings can predate the change of transport. Never pass an old
 // HTTP endpoint to the core as an explicit override of saved RNS settings.
@@ -46,7 +50,7 @@ func (c *Config) discardLegacyAddresses() {
 func Parse() *Config {
 	c := &Config{
 		DBPath:   "huginn.db",
-		ChunkTTL: "1w",
+		ChunkTTL: DefaultChunkTTL,
 	}
 
 	if data, err := os.ReadFile(configPath); err == nil {
@@ -62,7 +66,13 @@ func Parse() *Config {
 	flag.StringVar(&c.MuninnAddr, "muninn", c.MuninnAddr, "Muninn RNS destination (rns://<32 hex digits>)")
 	flag.StringVar(&c.Username, "username", c.Username, "your username (required)")
 	flag.StringVar(&c.DBPath, "db", c.DBPath, "path to SQLite database")
-	flag.StringVar(&c.ChunkTTL, "chunk-ttl", c.ChunkTTL, "chunk TTL (1d, 1w, 1m)")
+	flag.Func("chunk-ttl", "override saved chunk TTL (1d, 1w, 1m)", func(value string) error {
+		if !ValidChunkTTL(value) {
+			return fmt.Errorf("expected 1d, 1w or 1m")
+		}
+		c.ChunkTTL, c.ChunkTTLSet = strings.ToLower(value), true
+		return nil
+	})
 	flag.StringVar(&c.PeerFlag, "peer-flag", c.PeerFlag, "peer flag: thin (default), thick, very_thick")
 	known := strings.Join(c.MuninnServers, ",")
 	if v, ok := os.LookupEnv("MUNINN_SERVERS"); ok {
@@ -85,17 +95,17 @@ func Parse() *Config {
 	return c
 }
 
+var chunkTTLs = map[string]int{"1d": 86400, "1w": 604800, "1m": 2592000}
+
+func ValidChunkTTL(ttl string) bool {
+	return chunkTTLs[strings.ToLower(ttl)] > 0
+}
+
 func ChunkTTLSeconds(ttl string) int {
-	switch strings.ToLower(ttl) {
-	case "1d":
-		return 86400
-	case "1w":
-		return 604800
-	case "1m":
-		return 2592000
-	default:
-		return 604800
+	if seconds := chunkTTLs[strings.ToLower(ttl)]; seconds > 0 {
+		return seconds
 	}
+	return chunkTTLs[DefaultChunkTTL]
 }
 
 func (c *Config) Save() error {

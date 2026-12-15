@@ -136,7 +136,10 @@ func (m *Messenger) SendCallbackRequest(req CallbackRequest, ttl int) error {
 		return fmt.Errorf("callback button not found")
 	}
 	sender, err := m.store.GetMessageSender(messageID)
-	if err != nil || sender == account.Key || original.From == account.Username || original.ChatID == SavedMessagesChatID || original.SendError != "" {
+	if original.AuthorKey != "" {
+		sender = original.AuthorKey
+	}
+	if err != nil || sender == account.Key || (original.AuthorKey == "" && original.From == account.Username) || original.ChatID == SavedMessagesChatID || original.SendError != "" {
 		return fmt.Errorf("cannot press a button on an outgoing message")
 	}
 	if m.findPeerByKey(sender) == nil {

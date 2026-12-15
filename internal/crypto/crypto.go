@@ -8,6 +8,7 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"io"
 
 	"golang.org/x/crypto/curve25519"
@@ -107,6 +108,9 @@ func DecryptAES(ciphertext, nonce, aesKey []byte) ([]byte, error) {
 	gcm, err := cipher.NewGCM(block)
 	if err != nil {
 		return nil, err
+	}
+	if len(nonce) != gcm.NonceSize() {
+		return nil, errors.New("invalid AES-GCM nonce length")
 	}
 	return gcm.Open(nil, nonce, ciphertext, nil)
 }

@@ -39,8 +39,11 @@ func (m *Messenger) prepareOutgoingMessage(message ChatMessage, filePaths []stri
 	if message.ChatID == SavedMessagesChatID {
 		return m.prepareSavedMessage(message, filePaths)
 	}
-	if ttl <= 0 {
-		ttl = config.ChunkTTLSeconds("1w")
+	if ttl < 0 {
+		return nil, fmt.Errorf("TTL must not be negative")
+	}
+	if ttl == 0 {
+		ttl = config.ChunkTTLSeconds(m.Config().ChunkTTL)
 	}
 	peer := m.findPeerByKey(message.ChatID)
 	if peer == nil {
