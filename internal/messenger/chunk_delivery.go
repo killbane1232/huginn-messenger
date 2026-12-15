@@ -2,7 +2,6 @@ package messenger
 
 import (
 	"log"
-	"math"
 	"time"
 
 	"github.com/killbane1232/huginn-messenger/internal/muninn"
@@ -14,7 +13,7 @@ import (
 const chunkDeliveryBatchSize = 16
 
 func remainingChunkTTL(c store.PendingChunk) int {
-	return int(math.Ceil(time.Until(c.CreatedAt.Add(time.Duration(c.TTLSeconds) * time.Second)).Seconds()))
+	return store.RemainingChunkTTL(c.CreatedAt, c.TTLSeconds, time.Now())
 }
 
 func (m *Messenger) distributePendingChunks() {

@@ -97,7 +97,7 @@ func TestCLIChunkTTLPrecedence(t *testing.T) {
 		if ttl == 0 {
 			ttl = 86400
 		}
-		want[msg.MsgID], want[msg.Files[0].FileID] = ttl, ttl
+		want[msg.MsgID], want[msg.Files[0].FileID] = ttl, 31536000
 	}
 	m.Shutdown()
 	checkQueuedTTL(t, db, want)

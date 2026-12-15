@@ -25,10 +25,10 @@ func TestAttachmentDeliveryPublishesTextBeforeStorageReply(t *testing.T) {
 	holder := rnstest.NewEndpoint(t.Name() + "-holder")
 	chunkRequests := make(chan protocol.ChunkGetRequest, 1)
 	storage, err := transport.New(holder, transport.Handlers{
-		ChunkGet: func(_ string, req protocol.ChunkGetRequest) ([]byte, bool) {
+		ChunkGet: func(_ string, req protocol.ChunkGetRequest) ([]byte, int, bool) {
 			chunkRequests <- req
 			<-release
-			return nil, false
+			return nil, 0, false
 		},
 	})
 	if err != nil {

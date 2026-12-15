@@ -64,7 +64,7 @@ func TestDeliveryCleanupMustRetainUndeliveredPayload(t *testing.T) {
 	if err != nil || len(pending) != 1 {
 		t.Fatal("test requires an unplaced outgoing chunk")
 	}
-	data, ok := m.handleChunkGet("recipient", protocol.ChunkGetRequest{FileID: id, ChunkIndex: 0})
+	data, _, ok := m.handleChunkGet("recipient", protocol.ChunkGetRequest{FileID: id, ChunkIndex: 0})
 	if !ok || len(data) == 0 {
 		t.Fatal("housekeeping deleted the sender's undelivered payload while pending_chunks still contains it")
 	}
@@ -324,5 +324,50 @@ func TestFirstRNSMessageNeverCreatesChatForDeviceAddress(t *testing.T) {
 				t.Fatal("device address used as chat key")
 			}
 		})
+	}
+}
+
+func TestFileAndMessageTTLsAcrossOldAndNewPeers(t *testing.T) {
+	sender, receiver := savedTestMessenger(t, ""), savedTestMessenger(t, "")
+	rememberKeyboardPeer(t, sender, receiver)
+	input := filepath.Join(t.TempDir(), "report.txt")
+	if err := os.WriteFile(input, make([]byte, chunk.ChunkSize+1), 0600); err != nil {
+		t.Fatal(err)
+	}
+	outgoing, err := sender.prepareOutgoing(receiver.Key, "caption", []string{input}, 1234)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var files, messages int
+	for _, part := range outgoing.chunks {
+		expected, legacy := 1234, 604800
+		if part.Persist {
+			files++
+			expected, legacy = 31536000, 31536000
+		} else {
+			messages++
+		}
+		if part.TTLSeconds != expected || remainingChunkTTL(part) > expected || remainingChunkTTL(part) < expected-30 {
+			t.Fatalf("wrong initial TTL: %d", part.TTLSeconds)
+		}
+		req := protocol.ChunkStoreRequest{FileID: part.FileID, ChunkIndex: part.ChunkIndex, Data: part.Data}
+		if err = receiver.handleChunkStore(sender.ID, req); err != nil {
+			t.Fatal(err)
+		}
+		if _, ttl, err := receiver.store.GetChunkWithTTL(part.FileID, part.ChunkIndex); err != nil || ttl > legacy || ttl < legacy-30 {
+			t.Fatalf("legacy fallback %d, want %d: %v", ttl, legacy, err)
+		}
+		req.FileID = "new-" + req.FileID
+		req.TTLSeconds = 81
+		if err = receiver.handleChunkStore(sender.ID, req); err != nil {
+			t.Fatal(err)
+		}
+		data, ttl, ok := receiver.handleChunkGet("reader", protocol.ChunkGetRequest{FileID: req.FileID, ChunkIndex: req.ChunkIndex})
+		if !ok || len(data) == 0 || ttl > 81 || ttl < 51 {
+			t.Fatalf("holder did not forward remaining lifetime: %d", ttl)
+		}
+	}
+	if files != 2 || messages == 0 {
+		t.Fatal("incomplete test payload")
 	}
 }

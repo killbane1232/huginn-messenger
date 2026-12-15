@@ -1,6 +1,25 @@
 package store
 
-import "time"
+import (
+	"math"
+	"time"
+)
+
+// FileChunkTTLSeconds is independent of the text/manifest delivery setting.
+const FileChunkTTLSeconds = 365 * 24 * 60 * 60
+
+// Wire TTLs have whole-second precision. Never restart a lease when a
+// previously saved chunk is handed to another peer.
+func RemainingChunkTTL(created time.Time, ttl int, now time.Time) int {
+	if ttl <= 0 {
+		return 0
+	}
+	remaining := created.Add(time.Duration(ttl) * time.Second).Sub(now)
+	if remaining <= 0 {
+		return 0
+	}
+	return min(ttl, int(math.Ceil(remaining.Seconds())))
+}
 
 // SQLite julianday does not understand every historical time.Time encoding
 // (including the timezone suffix written by the Go SQLite driver).

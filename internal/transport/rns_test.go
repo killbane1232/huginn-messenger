@@ -102,3 +102,40 @@ func TestRNSReplicationManifestProcessedBeforeChunks(t *testing.T) {
 		t.Fatal("missing replication chunk")
 	}
 }
+
+func TestChunkGetPreservesRemainingTTL(t *testing.T) {
+	received := make(chan protocol.ChunkStoreRequest, 1)
+	holder, err := New(rnstest.NamedEndpoint("holder"), Handlers{
+		ChunkGet: func(peer string, req protocol.ChunkGetRequest) ([]byte, int, bool) {
+			return []byte("piece"), 42, true
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer holder.CloseAll()
+	receiver, err := New(rnstest.NamedEndpoint("reader"), Handlers{
+		ChunkStore: func(peer string, part protocol.ChunkStoreRequest) error {
+			received <- part
+			return nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer receiver.CloseAll()
+	if err := receiver.Connect(context.Background(), "holder"); err != nil {
+		t.Fatal(err)
+	}
+	if err := receiver.SendChunkGet("holder", protocol.ChunkGetRequest{FileID: "document", ChunkIndex: 7}); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case part := <-received:
+		if part.FileID != "document" || part.ChunkIndex != 7 || string(part.Data) != "piece" || part.TTLSeconds != 42 {
+			t.Fatalf("reply lost remaining TTL: %+v", part)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("missing chunk reply")
+	}
+}

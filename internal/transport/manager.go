@@ -28,7 +28,7 @@ type Network interface {
 type Handlers struct {
 	ChatMsgChan       chan protocol.ChatMessage
 	ChunkStore        func(peerID string, req protocol.ChunkStoreRequest) error
-	ChunkGet          func(peerID string, req protocol.ChunkGetRequest) ([]byte, bool)
+	ChunkGet          func(peerID string, req protocol.ChunkGetRequest) (data []byte, ttlSeconds int, ok bool)
 	ReloginReq        func(peerID string, req protocol.ReloginRequest)
 	ReloginResp       func(peerID string, resp protocol.ReloginResponse)
 	ReloginChunk      func(peerID string, chunk protocol.ReloginChunk)
@@ -99,12 +99,13 @@ func (m *Manager) onMessage(remoteID string, env protocol.Envelope) {
 		}
 		var req protocol.ChunkGetRequest
 		if json.Unmarshal(env.Data, &req) == nil {
-			data, ok := m.ChunkGet(remoteID, req)
+			data, ttl, ok := m.ChunkGet(remoteID, req)
 			if ok {
 				m.sendEnvelope(remoteID, protocol.MsgTypeChunkData, protocol.ChunkStoreRequest{
 					FileID:     req.FileID,
 					ChunkIndex: req.ChunkIndex,
 					Data:       data,
+					TTLSeconds: ttl,
 				})
 			}
 		}

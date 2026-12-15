@@ -3,11 +3,15 @@ package store
 import "time"
 
 func (s *SQLiteStore) StorePendingChunk(pc *PendingChunk) error {
+	ttl := pc.TTLSeconds
+	if ttl <= 0 {
+		ttl = FileChunkTTLSeconds
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	_, err := s.db.Exec(
 		`INSERT OR REPLACE INTO pending_chunks (file_id, chunk_index, recipient_id, sender_id, data, hash, signature, created_at, placed, ttl_seconds, persist) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		pc.FileID, pc.ChunkIndex, pc.RecipientID, pc.SenderID, pc.Data, pc.Hash, pc.Signature, pc.CreatedAt, pc.Placed, pc.TTLSeconds, pc.Persist)
+		pc.FileID, pc.ChunkIndex, pc.RecipientID, pc.SenderID, pc.Data, pc.Hash, pc.Signature, pc.CreatedAt, pc.Placed, ttl, pc.Persist)
 	return err
 }
 

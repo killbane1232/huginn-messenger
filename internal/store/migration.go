@@ -188,6 +188,26 @@ func resumeMigration(tx *sql.Tx, m Migration) (string, error) {
 				FROM pragma_table_xinfo(?) WHERE name = ? COLLATE NOCASE`,
 				match[3], match[4] != "", match[5], match[1], match[2]).Scan(&compatible)
 			if err == sql.ErrNoRows {
+				if m.ID == "002" {
+					// Before 002 these rows had no TTL at all. Apply the same
+					// backfill as 023 instead of the historical column default.
+					if match[2] == "ttl_seconds" {
+						script += "\nUPDATE " + match[1] + " SET ttl_seconds = 31536000, created_at = CURRENT_TIMESTAMP;"
+					}
+					if match[2] == "created_at" {
+						// SQLite refuses ADD COLUMN DEFAULT CURRENT_TIMESTAMP
+						// on populated tables. Keep the original table and its
+						// payloads in place. New writes always supply created_at.
+						var populated bool
+						if err := tx.QueryRow("SELECT EXISTS(SELECT 1 FROM chunks)").Scan(&populated); err != nil {
+							return "", err
+						}
+						if populated {
+							script = strings.Replace(script, match[0],
+								"ALTER TABLE chunks ADD COLUMN created_at DATETIME NOT NULL DEFAULT '1970-01-01 00:00:00';\nUPDATE chunks SET created_at = CURRENT_TIMESTAMP;", 1)
+						}
+					}
+				}
 				continue
 			}
 			if err != nil {
