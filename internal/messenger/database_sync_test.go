@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/killbane1232/huginn-messenger/internal/muninn"
 	"github.com/killbane1232/huginn-messenger/internal/protocol"
 	"github.com/killbane1232/huginn-messenger/internal/store"
 )
@@ -157,5 +158,33 @@ func TestSyncRecoversLostManifestAndMissingChunk(t *testing.T) {
 	m.handleStateSyncChunk("peer", protocol.StateSyncChunk{TransferID: "second", Index: 1, Data: []byte{2}})
 	if transfer := m.stateSyncIncoming["peer"]; transfer == nil || transfer.received != 0 {
 		t.Fatal("late chunk mixed into retry")
+	}
+}
+
+func TestPreviousProfileJobsCannotWriteActiveHistory(t *testing.T) {
+	m := newDeliveryTestMessenger(t, "")
+	m.peers = []muninn.Peer{{Login: "friend", SignatureKey: "sign", IDS: []string{"source"}}}
+	frame := protocol.ChatMessage{From: "source", RecipientKey: "old:key", Text: "private", MsgID: "old"}
+	m.processDirect(frame)
+	if seen, err := m.store.FindMessageById(frame.MsgID); err != nil || seen {
+		t.Fatal("old direct frame", err)
+	}
+	if m.collectAndProcessMessage("old", []muninn.ChunkRecord{{RecipientID: frame.RecipientKey, FileID: "old", PeerID: m.ID}}) {
+		t.Fatal("tracked records for previous account")
+	}
+	if failed, err := m.store.IsChunkFailed("old", 0); err != nil || failed {
+		t.Fatal("old retry state", err)
+	}
+	frame.RecipientKey = m.Key
+	m.processDirect(frame)
+	if seen, err := m.store.FindMessageById(frame.MsgID); err != nil || !seen {
+		t.Fatal("current frame missing", err)
+	}
+	m.queueAttachment(FileMeta{FileID: "file", Filename: "old", TotalChunks: 1}, "friend:sign", "")
+	pd := m.pendingFileDownloads["file"]
+	clear(m.pendingFileDownloads)
+	m.processQueuedFile(pd)
+	if _, err := m.store.GetFileDownload("file"); err != sql.ErrNoRows {
+		t.Fatal("stale attachment job persisted", err)
 	}
 }

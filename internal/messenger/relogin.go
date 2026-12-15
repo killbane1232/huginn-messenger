@@ -134,6 +134,8 @@ func (m *Messenger) ApplyReloginSignature(signature string) error {
 	}
 	// Never expose a new identity before the history, keys and settings
 	// have all committed. A failed transfer keeps the old local account.
+	m.profileMu.Lock()
+	defer m.profileMu.Unlock()
 	switching := !ed25519.PublicKey(signPublic).Equal(m.account().signPublic)
 	m.downloadMu.Lock()
 	m.configMu.Lock()
@@ -178,14 +180,11 @@ func (m *Messenger) ApplyReloginSignature(signature string) error {
 	}
 	m.downloadMu.Unlock()
 	m.reloadReplicatedPeers()
-	if result.snapshot.Version == reloginSnapshotVersion {
-		m.queueFileDownloads(result.snapshot.Messages, peerID, peerUsername)
-	}
+	m.resumeFileDownloads()
 	return nil
 }
 
 func (m *Messenger) handleReloginRequest(peerID string, req protocol.ReloginRequest) {
-	account := m.account()
 	parts := strings.SplitN(req.Signature, ":", 2)
 	log.Printf("relogin: handle")
 	if len(parts) != 2 {
@@ -203,17 +202,21 @@ func (m *Messenger) handleReloginRequest(peerID string, req protocol.ReloginRequ
 	if err != nil {
 		return
 	}
-	if !crypto.Verify(account.signPublic, challenge, sig) {
+	// A concurrent local profile switch must not substitute a different
+	// account between checking the signature and building the snapshot.
+	m.profileMu.RLock()
+	if !crypto.Verify(m.account().signPublic, challenge, sig) {
+		m.profileMu.RUnlock()
 		log.Printf("relogin: invalid signature from %s", peerID)
 		return
 	}
 	keysData, err := m.store.GetKeysJSON()
-	if err != nil {
-		log.Printf("relogin: read keys from db: %v", err)
-		_ = m.transport.SendReloginResponse(peerID, protocol.ReloginResponse{Error: "read source keys"})
-		return
+	var replica []byte
+	var replicaHash string
+	if err == nil {
+		replica, replicaHash, err = m.buildReloginReplica()
 	}
-	replica, replicaHash, err := m.buildReloginReplica()
+	m.profileMu.RUnlock()
 	if err != nil {
 		log.Printf("relogin: build replication snapshot: %v", err)
 		_ = m.transport.SendReloginResponse(peerID, protocol.ReloginResponse{Error: "build replication snapshot"})

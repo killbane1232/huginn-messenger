@@ -21,3 +21,4 @@ CREATE TABLE inactive_pending_chunks (
     account TEXT, file_id TEXT, chunk_index INTEGER, recipient_id TEXT, sender_id TEXT,
     data BLOB, hash TEXT, signature TEXT, created_at DATETIME, placed BOOLEAN, ttl_seconds INTEGER, persist BOOLEAN
 );
+CREATE INDEX inactive_message_id ON inactive_messages(message_uid,account);

@@ -21,6 +21,7 @@ import (
 )
 
 type instance struct {
+	resetEvents        chan chan struct{}
 	m                  *messenger.Messenger
 	cfg                *config.Config
 	events             chan Event
@@ -207,15 +208,18 @@ func createMessengerConfigured(replaceExisting, botUpdates bool, goUser, goMunin
 	}
 	if err := m.SaveConfig(cfg); err != nil {
 		log.Printf("save config to db: %v", err)
+		m.Shutdown()
+		return -2
 	}
 	log.Printf("config loaded from db, username=%s", cfg.Username)
 
 	inst := &instance{
-		m:          m,
-		cfg:        cfg,
-		events:     make(chan Event, 100),
-		done:       make(chan struct{}),
-		botUpdates: botUpdates,
+		resetEvents: make(chan chan struct{}),
+		m:           m,
+		cfg:         cfg,
+		events:      make(chan Event, 100),
+		done:        make(chan struct{}),
+		botUpdates:  botUpdates,
 	}
 
 	go inst.eventLoop()
@@ -237,6 +241,26 @@ func parsePeerFlag(value string) (muninn.PeerFlag, bool) {
 }
 
 func (inst *instance) eventLoop() {
+	for {
+		reset := inst.forwardEvents()
+		if reset == nil {
+			return
+		}
+		// The old subscriptions are closed and this is the only producer.
+		inst.eventMu.Lock()
+		for len(inst.events) > 0 {
+			select {
+			case <-inst.events:
+			default:
+			}
+		}
+		inst.lastReadConnection = ""
+		inst.eventMu.Unlock()
+		close(reset)
+	}
+}
+
+func (inst *instance) forwardEvents() chan struct{} {
 	peerCh := inst.m.SubscribePeers()
 	defer inst.m.UnsubscribePeers(peerCh)
 	var msgCh chan messenger.ChatMessage
@@ -277,8 +301,10 @@ func (inst *instance) eventLoop() {
 			data, _ := json.Marshal(fileReady)
 			inst.pushEvent("file_ready", data)
 
+		case reset := <-inst.resetEvents:
+			return reset
 		case <-inst.done:
-			return
+			return nil
 		}
 	}
 }
@@ -804,12 +830,23 @@ func messenger_generate_relogin_signature(handle C.long) *C.char {
 
 //export messenger_apply_relogin_signature
 func messenger_apply_relogin_signature(handle C.long, signature *C.char) *C.char {
+	instanceLifecycleMu.RLock()
+	defer instanceLifecycleMu.RUnlock()
 	inst := getInstance(int64(handle))
 	if inst == nil {
 		return errorJSON("invalid handle")
 	}
 	if err := inst.m.ApplyReloginSignature(C.GoString(signature)); err != nil {
 		return errorJSON(err.Error())
+	}
+	if inst.resetEvents != nil {
+		reset := make(chan struct{})
+		select {
+		case inst.resetEvents <- reset:
+			<-reset
+		case <-inst.done:
+			return errorJSON("instance closed")
+		}
 	}
 	return okJSON()
 }

@@ -64,7 +64,7 @@ func TestPersonalChunkSelectionProtectsRelayPayloads(t *testing.T) {
 	if err := db.ClearPersonalFileChunks([]string{"received"}); err != nil {
 		t.Fatal(err)
 	}
-	if db.IsChunkFailed("received", 0) {
+	if failed, err := db.IsChunkFailed("received", 0); failed || err != nil {
 		t.Fatal("download retry remains")
 	}
 	if err := db.StoreChunk("received", 0, []byte("late reply"), 3600); err != nil {

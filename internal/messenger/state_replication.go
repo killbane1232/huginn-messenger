@@ -89,6 +89,10 @@ func (m *Messenger) refreshReplicaConnections() {
 		seen[peer.ID] = struct{}{}
 
 		m.stateSyncMu.Lock()
+		if m.account().Key != account.Key {
+			m.stateSyncMu.Unlock()
+			return
+		}
 		m.replicaPeers[peer.ID] = true
 		m.stateSyncMu.Unlock()
 
@@ -103,6 +107,10 @@ func (m *Messenger) refreshReplicaConnections() {
 }
 
 func (m *Messenger) isAuthorizedReplicaPeer(peerID string) bool {
+	return m.verifyReplicaPeer(peerID, true)
+}
+
+func (m *Messenger) verifyReplicaPeer(peerID string, allowCache bool) bool {
 	account := m.account()
 	if peerID == "" || peerID == m.ID {
 		return false
@@ -110,24 +118,22 @@ func (m *Messenger) isAuthorizedReplicaPeer(peerID string) bool {
 	m.stateSyncMu.Lock()
 	authorized := m.replicaPeers[peerID]
 	m.stateSyncMu.Unlock()
-	if authorized {
+	if allowCache && authorized {
 		return true
 	}
 
 	peer, err := m.muninnClient.Get(m.ctx, peerID)
-	if err != nil || peer == nil {
-		return false
-	}
-	if peer.ID != peerID || peer.IsFake || peer.Key() != account.Key || peer.TTLSeconds <= 0 {
-		return false
-	}
-	if !peer.LastSeen.Add(time.Duration(peer.TTLSeconds) * time.Second).After(time.Now()) {
-		return false
-	}
-
 	m.stateSyncMu.Lock()
+	defer m.stateSyncMu.Unlock()
+	if m.account().Key != account.Key {
+		return false
+	}
+	if err != nil || peer == nil || peer.ID != peerID || peer.IsFake || peer.Key() != account.Key ||
+		peer.TTLSeconds <= 0 || !peer.LastSeen.Add(time.Duration(peer.TTLSeconds)*time.Second).After(time.Now()) {
+		delete(m.replicaPeers, peerID)
+		return false
+	}
 	m.replicaPeers[peerID] = true
-	m.stateSyncMu.Unlock()
 	return true
 }
 
@@ -172,6 +178,7 @@ func (m *Messenger) handlePeerDisconnected(peerID string) {
 		return
 	}
 	m.stateSyncMu.Lock()
+	delete(m.replicaPeers, peerID)
 	delete(m.stateSyncRequested, peerID)
 	delete(m.stateSyncIncoming, peerID)
 	delete(m.stateSyncOutgoing, peerID)
@@ -179,7 +186,10 @@ func (m *Messenger) handlePeerDisconnected(peerID string) {
 }
 
 func (m *Messenger) handleStateSyncRequest(peerID string, req protocol.StateSyncRequest) {
-	if !m.isAuthorizedReplicaPeer(peerID) {
+	m.profileMu.RLock()
+	defer m.profileMu.RUnlock()
+	// A connected destination may have switched accounts since discovery.
+	if !m.verifyReplicaPeer(peerID, false) {
 		log.Printf("state sync: rejected request from non-equivalent peer %s", peerID)
 		return
 	}
@@ -263,6 +273,8 @@ func (m *Messenger) sanitizeStateSyncMessages(messages []store.ReplicatedMessage
 		if err := json.Unmarshal(messages[index].Data, &message); err != nil {
 			return fmt.Errorf("decode state sync message %s: %w", messages[index].MessageUID, err)
 		}
+		message.DeliveryStatus, message.DeliveryUpdatedAt = "", 0
+		message.TTLSeconds = 0
 		message.Files = withoutLocalFilePaths(message.Files)
 		for fileIndex := range message.Files {
 			message.Files[fileIndex].SourcePeerID = m.ID
@@ -412,6 +424,8 @@ func (m *Messenger) finishStateSyncImport(peerID string, transfer *stateSyncInco
 		m.failStateSyncImport(peerID, transfer, fmt.Errorf("state sync checkpoint mismatch"))
 		return
 	}
+	m.profileMu.RLock()
+	defer m.profileMu.RUnlock()
 	m.stateSyncMu.Lock()
 	if m.stateSyncIncoming[peerID] != transfer || m.account().Key != account.Key {
 		m.stateSyncMu.Unlock()
@@ -476,28 +490,25 @@ func (m *Messenger) clearIncomingStateSync(peerID string, transfer *stateSyncInc
 
 func (m *Messenger) handleStateSyncAck(peerID string, ack protocol.StateSyncAck) {
 	m.stateSyncMu.Lock()
+	defer m.stateSyncMu.Unlock()
 	transfer := m.stateSyncOutgoing[peerID]
 	if transfer == nil || transfer.transferID != ack.TransferID || transfer.checkpoint != ack.Checkpoint {
-		m.stateSyncMu.Unlock()
+
 		return
 	}
 	if ack.Error != "" {
 		delete(m.stateSyncOutgoing, peerID)
-		m.stateSyncMu.Unlock()
+
 		log.Printf("state sync: peer %s rejected transfer: %s", peerID, ack.Error)
 		return
 	}
-	m.stateSyncMu.Unlock()
 
 	checkedAt := time.UnixMicro(ack.Checkpoint).UTC()
 	if err := m.store.SetLastStateCheck(peerID, checkedAt); err != nil {
 		log.Printf("state sync: persist checkpoint for %s: %v", peerID, err)
 		return
 	}
-	m.stateSyncMu.Lock()
-	if m.stateSyncOutgoing[peerID] == transfer {
-		delete(m.stateSyncOutgoing, peerID)
-	}
-	m.stateSyncMu.Unlock()
+	delete(m.stateSyncOutgoing, peerID)
+
 	log.Printf("state sync: peer %s acknowledged checkpoint %s", peerID, checkedAt.Format(time.RFC3339Nano))
 }

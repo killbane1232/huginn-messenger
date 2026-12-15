@@ -75,7 +75,9 @@ func (m *Messenger) prepareOutgoingMessage(message ChatMessage, filePaths []stri
 	}
 	sentAt := message.Timestamp
 	queuedAt := time.Now().UTC()
-	message.Files, message.SendError, message.TTLSeconds = nil, "", 0
+	message.Files, message.SendError, message.TTLSeconds = nil, "", ttl
+	message.DeliveryStatus = "queued"
+	message.DeliveryUpdatedAt = max(queuedAt.UnixMicro(), message.DeliveryUpdatedAt+1)
 	outgoing := &outgoingMessage{peer: *peer, message: message}
 	for _, path := range filePaths {
 		meta, chunks, err := m.prepareFileChunks(path, queuedAt)
@@ -171,7 +173,7 @@ func (m *Messenger) pendingEnvelopes(envelopes []chunk.Envelope, recipient strin
 }
 
 func (m *Messenger) deliverOutgoing(outgoing *outgoingMessage) {
-	if outgoing.message.ChatID == SavedMessagesChatID {
+	if outgoing.message.AuthorKey != m.account().Key || outgoing.message.ChatID == SavedMessagesChatID {
 		return
 	}
 	peer, msg := outgoing.peer, outgoing.message
@@ -193,7 +195,7 @@ func (m *Messenger) deliverOutgoing(outgoing *outgoingMessage) {
 			}
 		}
 		if m.IsPeerConnected(peer.ID) {
-			if err := m.transport.SendMessage(peer.ID, msg.Text, msg.Timestamp, msg.MsgID); err != nil {
+			if err := m.transport.SendMessageTo(peer.ID, peer.Key(), msg.Text, msg.Timestamp, msg.MsgID); err != nil {
 				log.Printf("direct send %s deferred to durable queue: %v", msg.MsgID, err)
 			}
 		}

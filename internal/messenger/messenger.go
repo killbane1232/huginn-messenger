@@ -24,11 +24,13 @@ import (
 )
 
 type ChatMessage struct {
-	AuthorKey  string     `json:"author_key,omitempty"`
-	Revision   int64      `json:"revision,omitempty"`
-	RevisionID string     `json:"revision_id,omitempty"`
-	EditedAt   *time.Time `json:"edited_at,omitempty"`
-	IsEdit     bool       `json:"-"`
+	DeliveryStatus    string     `json:"delivery_status,omitempty"`
+	DeliveryUpdatedAt int64      `json:"delivery_updated_at,omitempty"`
+	AuthorKey         string     `json:"author_key,omitempty"`
+	Revision          int64      `json:"revision,omitempty"`
+	RevisionID        string     `json:"revision_id,omitempty"`
+	EditedAt          *time.Time `json:"edited_at,omitempty"`
+	IsEdit            bool       `json:"-"`
 
 	ReplyMarkup     *InlineKeyboardMarkup `json:"reply_markup,omitempty"`
 	ReplyParameters *ReplyParameters      `json:"reply_parameters,omitempty"`
@@ -146,6 +148,7 @@ func (m *Messenger) account() accountSnapshot {
 }
 
 type Messenger struct {
+	profileMu         sync.RWMutex
 	identityMu        sync.RWMutex
 	legacy            legacyDevice
 	messageEditMu     sync.Mutex
@@ -385,6 +388,15 @@ func New(username string, muninnClient *muninn.Client, dbPath string, opts ...Me
 	if err := st.SaveAppConfig(appCfg); err != nil {
 		return nil, err
 	}
+	// A stopped device may have been offline longer than the message TTL.
+	// Resolve its queue before any history can be read or retried.
+	now := time.Now()
+	if err := st.DeleteExpiredChunks(now); err != nil {
+		return nil, fmt.Errorf("expire stored chunks: %w", err)
+	}
+	if err := st.DeleteExpiredPendingChunks(now); err != nil {
+		return nil, fmt.Errorf("expire outgoing queue: %w", err)
+	}
 	ctx, cancel := context.WithCancel(context.Background())
 	m := &Messenger{
 		legacy:            legacy,
@@ -423,6 +435,7 @@ func New(username string, muninnClient *muninn.Client, dbPath string, opts ...Me
 	m.async = newAsyncPool(ctx, asyncWorkerCount, asyncQueueSize)
 
 	m.transport, err = transport.New(network, transport.Handlers{
+		AccountKey:  func() string { return m.account().Key },
 		ChatMsgChan: peerMessages, ChunkStore: m.handleChunkStore, ChunkGet: m.handleChunkGet,
 		ReloginReq: m.handleReloginRequest, ReloginResp: m.handleReloginResponse, ReloginChunk: m.handleReloginChunk,
 		StateSyncReq: m.handleStateSyncRequest, StateSyncManifest: m.handleStateSyncManifest,
@@ -693,6 +706,18 @@ func (m *Messenger) prepareFileDownload(f FileMeta, senderID string) (store.File
 	return state, true
 }
 
+// A relogin or a cancellation can invalidate a job before a worker starts it.
+func (m *Messenger) processQueuedFile(pd *pendingFileDownload) {
+	m.profileMu.RLock()
+	defer m.profileMu.RUnlock()
+	m.pendingMu.Lock()
+	active := m.pendingFileDownloads[pd.fileMeta.FileID] == pd
+	m.pendingMu.Unlock()
+	if active {
+		m.processReceivedFileFromPeer(pd.fileMeta, pd.senderID, pd.preferredPeerID)
+	}
+}
+
 func (m *Messenger) scheduleReadyFile(id string) {
 	if m.async == nil {
 		return
@@ -707,7 +732,7 @@ func (m *Messenger) scheduleReadyFile(id string) {
 	busy := m.processingMsg["file:"+id]
 	m.processingMu.Unlock()
 	if !busy && m.store.HasFileChunks(id, pd.fileMeta.TotalChunks) {
-		m.async.trySubmit(func() { m.processReceivedFileFromPeer(pd.fileMeta, pd.senderID, pd.preferredPeerID) })
+		m.async.trySubmit(func() { m.processQueuedFile(pd) })
 	}
 }
 
@@ -732,7 +757,7 @@ func (m *Messenger) checkPendingFileDownloads() {
 		if !ok {
 			continue
 		}
-		m.processReceivedFileFromPeer(pd.fileMeta, pd.senderID, pd.preferredPeerID)
+		m.processQueuedFile(pd)
 	}
 }
 

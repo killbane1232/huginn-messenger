@@ -14,6 +14,7 @@ import (
 	"github.com/killbane1232/huginn-messenger/internal/chunk"
 	"github.com/killbane1232/huginn-messenger/internal/crypto"
 	"github.com/killbane1232/huginn-messenger/internal/muninn"
+	"github.com/killbane1232/huginn-messenger/internal/protocol"
 	"github.com/killbane1232/huginn-messenger/internal/store"
 )
 
@@ -23,60 +24,69 @@ func (m *Messenger) processPeerMessages() {
 	for {
 		select {
 		case msg := <-m.peerMessages:
-			// The authenticated RNS source is a device address, not a chat
-			// key. A temporary directory failure must not create a second
-			// conversation or prevent the encrypted copy from being received.
-			sender := m.findPeerByID(msg.From)
-			if sender == nil {
-				select {
-				case <-m.ctx.Done():
-					return
-				case <-time.After(100 * time.Millisecond):
-				}
-				sender = m.findPeerByID(msg.From)
-			}
-			if sender == nil || sender.SignatureKey == "" || sender.IsFake {
-				m.wakeRNS()
-				continue
-			}
-			if seen, _ := m.store.FindMessageById(msg.MsgID); seen {
-				continue
-			}
-			fromKey, fromLogin := sender.Key(), sender.Login
-			displayText := m.checkInviteText(msg.Text)
-			receivedAt := msg.Timestamp.UTC()
-			if msg.Timestamp.IsZero() {
-				receivedAt = time.Now().UTC()
-			}
-
-			cm := ChatMessage{
-				AuthorKey: fromKey,
-				From:      fromLogin,
-				ChatID:    fromKey,
-				Text:      displayText,
-				Timestamp: receivedAt,
-				MsgID:     msg.MsgID,
-			}
-			jsonData, _ := json.Marshal(cm)
-			if err := m.store.SaveMessage(msg.MsgID, fromKey, fromLogin, cm.ChatID, jsonData, cm.Timestamp); err != nil {
-				log.Printf("save message: %v", err)
-				continue
-			}
-			if latest, err := m.store.GetMessage(msg.MsgID); err == nil {
-				_ = json.Unmarshal(latest, &cm)
-			}
-			m.msgSubsMu.Lock()
-			for _, sub := range m.msgSubs {
-				select {
-				case sub <- cm:
-				default:
-				}
-			}
-			m.msgSubsMu.Unlock()
+			m.processDirect(msg)
 		case <-m.ctx.Done():
 			return
 		}
 	}
+}
+
+func (m *Messenger) processDirect(msg protocol.ChatMessage) {
+	m.profileMu.RLock()
+	defer m.profileMu.RUnlock()
+	if msg.RecipientKey != "" && msg.RecipientKey != m.account().Key {
+		return
+	}
+	// The authenticated RNS source is a device address, not a chat
+	// key. A temporary directory failure must not create a second
+	// conversation or prevent the encrypted copy from being received.
+	sender := m.findPeerByID(msg.From)
+	if sender == nil {
+		select {
+		case <-m.ctx.Done():
+			return
+		case <-time.After(100 * time.Millisecond):
+		}
+		sender = m.findPeerByID(msg.From)
+	}
+	if sender == nil || sender.SignatureKey == "" || sender.IsFake {
+		m.wakeRNS()
+		return
+	}
+	if seen, _ := m.store.FindMessageById(msg.MsgID); seen {
+		return
+	}
+	fromKey, fromLogin := sender.Key(), sender.Login
+	displayText := m.checkInviteText(msg.Text)
+	receivedAt := msg.Timestamp.UTC()
+	if msg.Timestamp.IsZero() {
+		receivedAt = time.Now().UTC()
+	}
+
+	cm := ChatMessage{
+		AuthorKey: fromKey,
+		From:      fromLogin,
+		ChatID:    fromKey,
+		Text:      displayText,
+		Timestamp: receivedAt,
+		MsgID:     msg.MsgID,
+	}
+	jsonData, _ := json.Marshal(cm)
+	if err := m.store.SaveMessage(msg.MsgID, fromKey, fromLogin, cm.ChatID, jsonData, cm.Timestamp); err != nil {
+		log.Printf("save message: %v", err)
+		return
+	}
+	if latest, err := m.store.GetMessage(msg.MsgID); err == nil {
+		_ = json.Unmarshal(latest, &cm)
+	}
+	m.msgSubsMu.Lock()
+	for _, sub := range m.msgSubs {
+		select {
+		case sub <- cm:
+		default:
+		}
+	}
+	m.msgSubsMu.Unlock()
 }
 
 // SendMessage acknowledges durable local acceptance, not remote delivery.
@@ -85,6 +95,8 @@ func (m *Messenger) SendMessage(to, text string, filePaths []string, ttlSeconds 
 }
 
 func (m *Messenger) SendMessageSync(to, text string, filePaths []string, ttlSeconds int) error {
+	m.profileMu.RLock()
+	defer m.profileMu.RUnlock()
 	outgoing, err := m.prepareOutgoing(to, text, filePaths, ttlSeconds)
 	if err != nil {
 		return err
@@ -97,6 +109,8 @@ func (m *Messenger) SendMessageSync(to, text string, filePaths []string, ttlSeco
 
 // RetryMessage replaces a saved failure only after its delivery payload is durable.
 func (m *Messenger) RetryMessage(msgID string) (*ChatMessage, error) {
+	m.profileMu.RLock()
+	defer m.profileMu.RUnlock()
 	m.messageEditMu.Lock()
 	defer m.messageEditMu.Unlock()
 	data, err := m.store.GetMessage(msgID)
@@ -166,7 +180,11 @@ func (m *Messenger) checkPendingMessages() {
 }
 
 func (m *Messenger) checkRecipientMessages(recipientID string) bool {
-	lastCheck := m.store.GetLastChunkCheck(recipientID)
+	lastCheck, err := m.store.GetLastChunkCheck(recipientID)
+	if err != nil {
+		log.Printf("read inbox cursor: %v", err)
+		return false
+	}
 	chunks, err := m.muninnClient.GetChunksByRecipient(m.ctx, recipientID, lastCheck-1)
 	if err != nil {
 		log.Printf("check %s: GetChunksByRecipient err: %v", recipientID, err)
@@ -189,11 +207,20 @@ func (m *Messenger) checkRecipientMessages(recipientID string) bool {
 			if updated > newLastCheck {
 				newLastCheck = updated
 			}
-			if m.store.IsChunkFailed(c.FileID, c.ChunkIndex) {
+			failed, err := m.store.IsChunkFailed(c.FileID, c.ChunkIndex)
+			if err != nil {
+				log.Printf("read failed chunk: %v", err)
+				return false
+			}
+			if failed {
 				log.Printf("check %s: skip failed chunk %s/%d", recipientID, c.FileID, c.ChunkIndex)
 				continue
 			}
-			hasMsg, _ := m.store.FindMessageById(c.FileID)
+			hasMsg, err := m.store.FindMessageById(c.FileID)
+			if err != nil {
+				log.Printf("read message receipt: %v", err)
+				return false
+			}
 			if hasMsg {
 				log.Printf("collecting %s skipped", c.FileID)
 				continue
@@ -210,7 +237,17 @@ func (m *Messenger) checkRecipientMessages(recipientID string) bool {
 	}
 
 	if safeToAdvance && newLastCheck > lastCheck {
-		m.store.SetLastChunkCheck(recipientID, newLastCheck)
+		m.profileMu.RLock()
+		if !m.ownsInbox(recipientID) {
+			m.profileMu.RUnlock()
+			return false
+		}
+		err := m.store.SetLastChunkCheck(recipientID, newLastCheck)
+		m.profileMu.RUnlock()
+		if err != nil {
+			log.Printf("save inbox cursor: %v", err)
+			return false
+		}
 	}
 	m.retryFailedChunks(recipientID)
 	return safeToAdvance
@@ -233,9 +270,24 @@ func (m *Messenger) releaseProcessMsg(msgID string) {
 	m.processingMu.Unlock()
 }
 
+// Directory results may arrive after an account switch.
+func (m *Messenger) ownsInbox(recipient string) bool {
+	if recipient == m.account().Key {
+		return true
+	}
+	uid, signature, ok := strings.Cut(recipient, ":")
+	if !ok || signature == "" {
+		return false
+	}
+	group, err := m.store.GetGroupChat(uid)
+	return err == nil && group.SignPublic == signature
+}
+
 func (m *Messenger) collectAndProcessMessage(msgID string, records []muninn.ChunkRecord) (tracked bool) {
+	m.profileMu.RLock()
+	defer m.profileMu.RUnlock()
 	account := m.account()
-	if len(records) == 0 {
+	if len(records) == 0 || (!records[0].Persist && records[0].RecipientID != "" && !m.ownsInbox(records[0].RecipientID)) {
 		return false
 	}
 	if !m.tryProcessMsg(msgID) {
@@ -446,6 +498,8 @@ func withoutLocalFilePaths(files []FileMeta) []FileMeta {
 }
 
 func (m *Messenger) MarkMessageRead(msgID string) error {
+	m.profileMu.RLock()
+	defer m.profileMu.RUnlock()
 	account := m.account()
 	data, err := m.store.GetMessage(msgID)
 	if err != nil {

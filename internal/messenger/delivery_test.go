@@ -224,7 +224,7 @@ func TestDeliveryCursorMustRetryTemporarilyUnknownSender(t *testing.T) {
 		t.Fatal(err)
 	}
 	m.checkRecipientMessages(m.Key)
-	if got := m.store.GetLastChunkCheck(m.Key); got != 300 {
+	if got, err := m.store.GetLastChunkCheck(m.Key); err != nil || got != 300 {
 		t.Fatalf("cursor=%d", got)
 	}
 	failed, _ := m.store.ListFailedChunks(m.Key)
@@ -370,5 +370,23 @@ func TestFileAndMessageTTLsAcrossOldAndNewPeers(t *testing.T) {
 	}
 	if files != 2 || messages == 0 {
 		t.Fatal("incomplete test payload")
+	}
+}
+
+func TestInboxCursorDoesNotAdvanceOnStorageFailure(t *testing.T) {
+	m := newDeliveryTestMessenger(t, "")
+	for _, cursor := range []int64{30, 12} {
+		if err := m.store.SetLastChunkCheck(m.Key, cursor); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got, err := m.store.GetLastChunkCheck(m.Key); err != nil || got != 30 {
+		t.Fatal("cursor regressed", got, err)
+	}
+	if err := m.store.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if m.checkRecipientMessages(m.Key) {
+		t.Fatal("database failure reported as a successful scan")
 	}
 }

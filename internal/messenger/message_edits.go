@@ -25,6 +25,8 @@ type EditMessageRequest struct {
 }
 
 func (m *Messenger) EditMessage(req EditMessageRequest) (*ChatMessage, error) {
+	m.profileMu.RLock()
+	defer m.profileMu.RUnlock()
 	account := m.account()
 	m.messageEditMu.Lock()
 	defer m.messageEditMu.Unlock()

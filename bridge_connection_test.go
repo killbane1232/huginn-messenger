@@ -36,7 +36,7 @@ func TestConnectionEventsFollowRNSInbox(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(m.Shutdown)
-	inst := &instance{m: m, events: make(chan Event, 100), done: make(chan struct{})}
+	inst := &instance{m: m, events: make(chan Event, 100), done: make(chan struct{}), resetEvents: make(chan chan struct{})}
 	finished := make(chan struct{})
 	go func() { inst.eventLoop(); close(finished) }()
 	t.Cleanup(func() { close(inst.done); <-finished })
@@ -83,6 +83,30 @@ func TestConnectionEventsFollowRNSInbox(t *testing.T) {
 	last := ""
 	inst.pushConnectionState(&last)
 	waitForState("connected")
+
+	// Switching accounts discards buffered events and refreshes the state
+	// from the new subscriptions instead of replaying the old inbox.
+	inst.pushEvent("message", []byte(`{"msg_id":"old-account"}`))
+	reset := make(chan struct{})
+	select {
+	case inst.resetEvents <- reset:
+	case <-time.After(5 * time.Second):
+		t.Fatal("reset not accepted")
+	}
+	select {
+	case <-reset:
+	case <-time.After(5 * time.Second):
+		t.Fatal("reset stalled")
+	}
+	select {
+	case event := <-inst.events:
+		if event.Type != "muninn_connection" {
+			t.Fatal("stale event", event.Type)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("connection not refreshed")
+	}
+
 }
 
 func TestConnectionEventRetriesFullQueueAndSuppressesDuplicates(t *testing.T) {
