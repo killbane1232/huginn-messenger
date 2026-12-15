@@ -153,6 +153,7 @@ type Messenger struct {
 	legacy            legacyDevice
 	messageEditMu     sync.Mutex
 	rnsConnected      atomic.Bool
+	rnsLastSuccess    atomic.Pointer[time.Time]
 	rnsInboxServer    atomic.Value
 	rnsScanJobs       chan rnsInboxScan
 	rnsScanResults    chan rnsInboxScan
