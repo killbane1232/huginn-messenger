@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
@@ -30,6 +31,9 @@ func (m *Messenger) EditMessage(req EditMessageRequest) (*ChatMessage, error) {
 	account := m.account()
 	m.messageEditMu.Lock()
 	defer m.messageEditMu.Unlock()
+	if req.Text != nil && strings.HasPrefix(*req.Text, invitePrefix) {
+		return nil, store.ErrInvitationInvalid
+	}
 	if req.MessageID == "" || (req.Text == nil && len(req.ReplyMarkup) == 0) {
 		return nil, fmt.Errorf("message_id and text or reply_markup are required")
 	}
@@ -60,7 +64,7 @@ func (m *Messenger) EditMessage(req EditMessageRequest) (*ChatMessage, error) {
 		if err := json.Unmarshal(previous, &msg); err != nil {
 			return nil, err
 		}
-		if (msg.AuthorKey != "" && msg.AuthorKey != account.Key) || msg.From != account.Username || msg.Hidden || msg.CallbackQuery != nil {
+		if (msg.AuthorKey != "" && msg.AuthorKey != account.Key) || msg.From != account.Username || msg.Hidden || msg.CallbackQuery != nil || msg.GroupInvitation != nil {
 			return nil, fmt.Errorf("only your own messages can be edited")
 		}
 		if req.ChatID != "" && req.ChatID != msg.ChatID {
@@ -138,7 +142,7 @@ func (m *Messenger) EditMessage(req EditMessageRequest) (*ChatMessage, error) {
 
 func (m *Messenger) receiveMessageEdit(transportID, sender, chat string, edit *store.MessageEdit) error {
 	account := m.account()
-	if edit.MessageID == "" || edit.Revision <= 0 || edit.RevisionID != transportID || edit.EditedAt.IsZero() {
+	if strings.HasPrefix(edit.Text, invitePrefix) || edit.MessageID == "" || edit.Revision <= 0 || edit.RevisionID != transportID || edit.EditedAt.IsZero() {
 		return fmt.Errorf("invalid message edit")
 	}
 	if _, err := uuid.Parse(edit.RevisionID); err != nil {

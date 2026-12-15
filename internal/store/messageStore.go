@@ -1,6 +1,7 @@
 package store
 
 import (
+	"database/sql"
 	"fmt"
 	"time"
 )
@@ -63,6 +64,13 @@ func (s *SQLiteStore) SaveMessage(msg_uid string, login string, senderLogin stri
 		return err
 	}
 	defer tx.Rollback()
+	if err := s.saveMessage(tx, msg_uid, login, senderLogin, chatID, data, created_at); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func (s *SQLiteStore) saveMessage(tx *sql.Tx, msg_uid, login, senderLogin, chatID string, data []byte, created_at time.Time) error {
 	result, err := tx.Exec(`
 		INSERT INTO messages (message_uid, login, sender_login, chat_id, data, created_at, state_updated_at)
 		VALUES (?, ?, ?, ?, ?, ?, ?)`,
@@ -93,7 +101,7 @@ func (s *SQLiteStore) SaveMessage(msg_uid string, login string, senderLogin stri
 	if err := s.enqueueBotMessage(tx, msg_uid, false); err != nil {
 		return err
 	}
-	return tx.Commit()
+	return nil
 }
 
 func (s *SQLiteStore) GetMessages(peerID string) ([][]byte, error) {

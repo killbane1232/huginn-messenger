@@ -12,6 +12,7 @@ import (
 // attachment index from messages. Bot events already have their own owner.
 var profileTables = []string{
 	"notification_inbox",
+	"pending_group_invitations",
 	"deleted_messages",
 	"pending_message_edits",
 	"saved_message_files",

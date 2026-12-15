@@ -322,11 +322,28 @@ sequenceDiagram
 `fake=true` и срок 24 часа. Она представляет общего адресата без отдельного
 соединения RNS.
 
-`InviteToGroupChat` отправляет выбранному участнику личное сообщение с
-префиксом `__group_invite__:` и JSON с идентификатором, именем, открытыми и
-закрытыми ключами группы. При обработке приглашения ядро добавляет новую
-группу в SQLite. Следующая сверка подписывает устройство на её адрес
-`uid:sign_public`.
+`InviteToGroupChat` передаёт ключи по личному зашифрованному каналу.
+Внутри зашифрованных фрагментов сохраняется совместимый с прежними версиями
+формат `__group_invite__:` и JSON группы. При повторной отправке ядро берёт
+ключи из `group_chats`. В историю, уведомления, журнал бота и ответы C ABI
+или stdio попадают только идентификатор группы, имя и статус приглашения.
+Миграция 028 очищает прежние записи истории и журнала, включая неактивные
+профили. Та же проверка применяется при импорте истории со старых устройств.
+
+Получатель проверяет формат личного сообщения, UUID, имя и обе пары ключей.
+В обычном сеансе Go или C ABI закрытые данные сохраняются отдельно в
+`pending_group_invitations`. До решения приглашение доступно на получившем
+его устройстве. Ядро не включает его в перенос и синхронизацию истории.
+При смене аккаунта такие данные остаются в профиле владельца.
+
+Вызов `RespondGroupInvitation` проверяет автора и личный чат. При согласии
+ядро добавляет запись в `group_chats`, при отказе оставляет группу без изменений.
+В той же транзакции оно меняет статус в истории и удаляет ожидающее приглашение
+и уведомление. При ошибке записи можно повторить решение. Принятая группа и
+итоговый статус синхронизируются с другими устройствами аккаунта. Если на них
+ожидает идентичное приглашение, статус обновляется и там. Сверка адресатов
+после вступления подписывает устройство на `uid:sign_public`. Автоматическое
+вступление для CLI и ботов описано в [README](../README.md#приглашения-в-группы).
 
 Для группового сообщения отправитель шифрует фрагменты открытым ключом группы
 и подписывает своим ключом. Участник расшифровывает сообщение закрытым ключом
@@ -489,7 +506,7 @@ sequenceDiagram
 | Контакты и история | `messenger_get_peers`, `messenger_search_peers`, `messenger_set_peer_name`, `messenger_get_history_page`, `messenger_get_chat_previews`, `messenger_get_messages_paginated` |
 | Отправка и правка | `messenger_send_message`, `messenger_send_message_json`, `messenger_send_file`, `messenger_send_callback_json`, `messenger_edit_message` |
 | Повтор и удаление ошибок | `messenger_retry_message`, `messenger_delete_failed_message` |
-| Группы | `messenger_create_group`, `messenger_get_groups`, `messenger_invite_to_group` |
+| Группы | `messenger_create_group`, `messenger_get_groups`, `messenger_invite_to_group`, `messenger_get_group_invitations`, `messenger_respond_group_invitation` |
 | События и прочтение | `messenger_get_event`, `messenger_set_event_callback`, `messenger_mark_read` |
 | Уведомления | `messenger_pending_notifications`, `messenger_ack_notification` |
 | Перенос учётной записи | `messenger_generate_relogin_signature`, `messenger_apply_relogin_signature` |

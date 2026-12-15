@@ -1,6 +1,7 @@
 package store
 
 import (
+	"bytes"
 	"database/sql"
 	"encoding/json"
 	"errors"
@@ -68,8 +69,9 @@ func applyPendingMessageEdits(tx *sql.Tx, id, localKey string) ([]byte, bool, er
 		return nil, false, err
 	}
 	var metadata struct {
-		Author   string          `json:"author_key"`
-		Callback json.RawMessage `json:"callback_query"`
+		Author     string          `json:"author_key"`
+		Callback   json.RawMessage `json:"callback_query"`
+		Invitation json.RawMessage `json:"group_invitation"`
 	}
 	if err := json.Unmarshal(data, &metadata); err != nil {
 		return data, false, nil
@@ -86,7 +88,7 @@ func applyPendingMessageEdits(tx *sql.Tx, id, localKey string) ([]byte, bool, er
 	if err != nil && err != sql.ErrNoRows {
 		return nil, false, err
 	}
-	changed := err == nil && len(metadata.Callback) == 0 && newerMessage(edit, data)
+	changed := err == nil && len(metadata.Callback) == 0 && len(metadata.Invitation) == 0 && newerMessage(edit, data)
 	if changed {
 		data, err = mergeMessageEdit(data, edit)
 		if err != nil {
@@ -184,6 +186,9 @@ func (s *SQLiteStore) QueueMessageEdit(id, transportID, chat string, previous, n
 }
 
 func importReplicatedMessage(tx *sql.Tx, message ReplicatedMessage, importedAt int64) (ReplicatedMessage, bool, error) {
+	if safe := redactLegacyInvitation(message.Data); safe != nil {
+		message.Data = safe
+	}
 	var current []byte
 	var login, sender, chat string
 	err := tx.QueryRow(`SELECT data, login, sender_login, chat_id FROM messages WHERE message_uid = ?`, message.MessageUID).Scan(&current, &login, &sender, &chat)
@@ -191,7 +196,13 @@ func importReplicatedMessage(tx *sql.Tx, message ReplicatedMessage, importedAt i
 		return message, false, err
 	}
 	if err == nil {
-		if login != message.Login || sender != message.SenderLogin || chat != message.ChatID || !newerMessage(message.Data, current) {
+		if login != message.Login || sender != message.SenderLogin || chat != message.ChatID {
+			return message, false, nil
+		}
+		if bytes.Contains(current, []byte(`"group_invitation"`)) {
+			return importInvitationDecision(tx, current, message)
+		}
+		if !newerMessage(message.Data, current) {
 			return message, false, nil
 		}
 		message.Data, err = mergeMessageEdit(current, message.Data)

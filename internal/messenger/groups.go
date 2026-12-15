@@ -2,6 +2,7 @@ package messenger
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"strings"
@@ -13,44 +14,97 @@ import (
 	"github.com/killbane1232/huginn-messenger/internal/store"
 )
 
-const invitePrefix = "__group_invite__:"
+const invitePrefix = store.InvitationPrefix
 
-type groupInvitePayload struct {
-	UID         string `json:"uid"`
-	Name        string `json:"name"`
-	EncPrivate  string `json:"enc_private"`
-	EncPublic   string `json:"enc_public"`
-	SignPrivate string `json:"sign_private"`
-	SignPublic  string `json:"sign_public"`
+// WithAutoAcceptGroupInvites is for unattended clients. A human-facing
+// session must explicitly approve an invitation before its keys become active.
+func WithAutoAcceptGroupInvites(enabled bool) MessengerOption {
+	return func(o *messengerOpts) { o.autoAcceptGroupInvites = enabled }
 }
 
-func parseInvitePayload(text string) (*groupInvitePayload, error) {
-	raw := strings.TrimPrefix(text, invitePrefix)
-	var inv groupInvitePayload
-	if err := json.Unmarshal([]byte(raw), &inv); err != nil {
+// saveIncomingMessage handles direct frames and encrypted inbox copies
+// identically. No message containing wire credentials is ever published.
+func (m *Messenger) saveIncomingMessage(msg *ChatMessage) ([]byte, error) {
+	if strings.HasPrefix(msg.Text, invitePrefix) {
+		group, err := store.ParseGroupInvitation(msg.Text)
+		valid := err == nil && msg.AuthorKey != "" && msg.ChatID == msg.AuthorKey && msg.MsgID != "" && msg.CallbackQuery == nil && len(msg.Files) == 0 && msg.ReplyMarkup == nil && msg.ReplyParameters == nil
+		*msg = ChatMessage{MsgID: msg.MsgID, AuthorKey: msg.AuthorKey, From: msg.From, ChatID: msg.ChatID, Timestamp: msg.Timestamp, GroupInvitation: &store.GroupInvitation{Status: store.InvitationInvalid}}
+		if valid {
+			status := store.InvitationPending
+			if m.autoAcceptGroupInvites {
+				status = store.InvitationAccepted
+			}
+			msg.Text = group.Name
+			msg.GroupInvitation = &store.GroupInvitation{UID: group.UID, Name: group.Name, Status: status}
+			data, err := json.Marshal(msg)
+			if err != nil {
+				return nil, err
+			}
+			err = m.store.SaveGroupInvitation(msg.MsgID, msg.AuthorKey, msg.From, data, msg.Timestamp, *group, m.autoAcceptGroupInvites)
+			if err == nil {
+				if m.autoAcceptGroupInvites {
+					m.wakeRNS()
+				}
+				return data, nil
+			}
+			if !errors.Is(err, store.ErrInvitationConflict) {
+				return nil, err
+			}
+			msg.GroupInvitation.Status = store.InvitationInvalid
+		}
+	}
+	data, err := json.Marshal(msg)
+	if err != nil {
 		return nil, err
 	}
-	return &inv, nil
+	return data, m.store.SaveMessage(msg.MsgID, msg.AuthorKey, msg.From, msg.ChatID, data, msg.Timestamp)
 }
 
-func (m *Messenger) checkInviteText(text string) string {
-	if !strings.HasPrefix(text, invitePrefix) {
-		return text
-	}
-	inv, err := parseInvitePayload(text)
+func (m *Messenger) GetGroupInvitations() ([]ChatMessage, error) {
+	m.profileMu.RLock()
+	defer m.profileMu.RUnlock()
+	result, err := m.decodeHistory(m.store.PendingGroupInvitations())
 	if err != nil {
-		return "Invalid group invitation. Request a new invitation."
+		return nil, store.ErrInvitationStorage
 	}
-	gc := &store.GroupChat{UID: inv.UID, Name: inv.Name, EncPrivate: inv.EncPrivate, EncPublic: inv.EncPublic, SignPrivate: inv.SignPrivate, SignPublic: inv.SignPublic, CreatedAt: time.Now()}
-	if err := m.store.CreateGroupChat(gc); err != nil {
-		log.Printf("cannot join group: %v", err)
-		return "Cannot join group. Request a new invitation."
+	return result, nil
+}
+
+func (m *Messenger) RespondGroupInvitation(messageID string, accept bool) (*ChatMessage, error) {
+	m.profileMu.RLock()
+	defer m.profileMu.RUnlock()
+	if strings.TrimSpace(messageID) == "" {
+		return nil, store.ErrInvitationInvalid
 	}
-	m.wakeRNS()
-	return fmt.Sprintf("You were invited to group chat: %s", inv.Name)
+	data, changed, err := m.store.RespondGroupInvitation(messageID, accept)
+	if err != nil {
+		switch err {
+		case store.ErrInvitationNotFound, store.ErrInvitationConflict, store.ErrInvitationInvalid:
+			return nil, err
+		default:
+			return nil, store.ErrInvitationStorage
+		}
+	}
+	msg, err := decodeHistoryMessage(data)
+	if err != nil {
+		return nil, store.ErrInvitationStorage
+	}
+	if changed {
+		if accept {
+			m.wakeRNS()
+		}
+		msg.IsEdit = true
+		m.publishOutgoing(msg)
+	}
+	return &msg, nil
 }
 
 func (m *Messenger) CreateGroupChat(name string) (*store.GroupChat, error) {
+	m.profileMu.RLock()
+	defer m.profileMu.RUnlock()
+	if !store.ValidGroupName(name) {
+		return nil, fmt.Errorf("invalid group name")
+	}
 	if existing, _ := m.store.GetGroupChatByName(name); existing != nil {
 		return nil, fmt.Errorf("group chat %q already exists", name)
 	}
@@ -146,22 +200,20 @@ func (m *Messenger) InviteToGroupChat(groupUID, memberID string) error {
 // Return the saved ID even for a rejected send. Never expose the payload
 // containing the invitation keys in a control channel response.
 func (m *Messenger) InviteToGroupChatResult(groupUID, memberID string) (string, error) {
+	m.profileMu.RLock()
+	defer m.profileMu.RUnlock()
+	if strings.TrimSpace(memberID) == "" || memberID == SavedMessagesChatID {
+		return "", store.ErrInvitationInvalid
+	}
 	gc, err := m.store.GetGroupChat(groupUID)
 	if err != nil {
 		return "", fmt.Errorf("group not found: %w", err)
 	}
-	inv := groupInvitePayload{
-		UID:         gc.UID,
-		Name:        gc.Name,
-		EncPrivate:  gc.EncPrivate,
-		EncPublic:   gc.EncPublic,
-		SignPrivate: gc.SignPrivate,
-		SignPublic:  gc.SignPublic,
+	if gc.Validate() != nil {
+		return "", store.ErrInvitationInvalid
 	}
-	invData, _ := json.Marshal(inv)
-	inviteText := invitePrefix + string(invData)
-
-	msg, err := m.SendMessageResult(memberID, inviteText, nil, 604800, nil)
+	inv := &store.GroupInvitation{UID: gc.UID, Name: gc.Name, Status: store.InvitationSent}
+	msg, err := m.queueMessage(ChatMessage{MsgID: uuid.NewString(), From: m.account().Username, ChatID: memberID, Timestamp: time.Now().UTC(), Text: gc.Name, GroupInvitation: inv}, nil, 604800)
 	if err != nil {
 		return "", err
 	}
