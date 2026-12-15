@@ -1,15 +1,8 @@
 package messenger
 
-// IsMuninnConnected reports the signaling connection, independently of cached
-// peers, successful health probes, or connections to other Huginn clients.
-func (m *Messenger) IsMuninnConnected() bool {
-	if m.rnsNetwork != nil {
-		return m.rnsConnected.Load()
-	}
-	return m.wsClient != nil && m.wsClient.IsConnected()
-}
+// IsMuninnConnected reports whether the last RNS inbox reconciliation succeeded.
+func (m *Messenger) IsMuninnConnected() bool { return m.rnsConnected.Load() }
 
-func (m *Messenger) IsRNS() bool                        { return m.rnsNetwork != nil }
 func (m *Messenger) ConnectionChanges() <-chan struct{} { return m.connectionChanges }
 func (m *Messenger) setRNSConnected(connected bool) {
 	if m.rnsConnected.Swap(connected) == connected {
@@ -23,7 +16,5 @@ func (m *Messenger) setRNSConnected(connected bool) {
 
 // WakeConnections reacts to OS network changes without destroying the core.
 func (m *Messenger) WakeConnections() {
-	if m.IsRNS() {
-		m.wakeRNS()
-	}
+	m.wakeRNS()
 }

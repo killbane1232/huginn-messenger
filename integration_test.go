@@ -1,15 +1,12 @@
 package main
 
 import (
-	"bytes"
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
 	"encoding/base64"
 	"encoding/json"
-	"fmt"
 	"net/http"
-	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -18,14 +15,13 @@ import (
 	"testing"
 	"time"
 
-	"github.com/gorilla/websocket"
 	"github.com/killbane1232/huginn-messenger/internal/chunk"
 	"github.com/killbane1232/huginn-messenger/internal/config"
 	"github.com/killbane1232/huginn-messenger/internal/crypto"
 	"github.com/killbane1232/huginn-messenger/internal/messenger"
 	"github.com/killbane1232/huginn-messenger/internal/muninn"
+	"github.com/killbane1232/huginn-messenger/internal/rnstest"
 	"github.com/killbane1232/huginn-messenger/internal/store"
-	pion "github.com/pion/webrtc/v4"
 )
 
 func keysJSONFromDB(t *testing.T, dbPath string) ([]byte, error) {
@@ -40,16 +36,6 @@ func keysJSONFromDB(t *testing.T, dbPath string) ([]byte, error) {
 		return nil, err
 	}
 	return []byte(keysJSON), nil
-}
-
-func iceServers() []pion.ICEServer {
-	return []pion.ICEServer{
-		{
-			URLs: []string{
-				"stun:stun.l.google.com:19302",
-			},
-		},
-	}
 }
 
 func seedReplicaDatabase(t *testing.T, dbPath, username, peerID, keysJSON string) {
@@ -254,28 +240,14 @@ func TestChunkLargeMessage(t *testing.T) {
 }
 
 type testMuninnServer struct {
-	mu      sync.Mutex
-	peers   map[string]*muninn.Peer
-	chunks  []muninn.ChunkRecord
-	signals map[string][]muninn.Signal
-	srv     *httptest.Server
-
-	wsMu      sync.Mutex
-	wsWriteMu sync.Mutex
-	wsConns   map[string]*websocket.Conn
-	upgrader  websocket.Upgrader
+	mu     sync.Mutex
+	peers  map[string]*muninn.Peer
+	chunks []muninn.ChunkRecord
+	srv    *rnstest.Server
 }
 
 func newTestMuninnServer() *testMuninnServer {
-	ts := &testMuninnServer{
-		peers:   make(map[string]*muninn.Peer),
-		chunks:  nil,
-		signals: make(map[string][]muninn.Signal),
-		wsConns: make(map[string]*websocket.Conn),
-		upgrader: websocket.Upgrader{
-			CheckOrigin: func(r *http.Request) bool { return true },
-		},
-	}
+	ts := &testMuninnServer{peers: make(map[string]*muninn.Peer)}
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /api/v1/peers", ts.handleRegister)
 	mux.HandleFunc("GET /api/v1/peers", ts.handleList)
@@ -289,24 +261,15 @@ func newTestMuninnServer() *testMuninnServer {
 	mux.HandleFunc("GET /api/v1/files/{fileID}/chunks", ts.handleGetChunksByFileID)
 	mux.HandleFunc("GET /api/v1/recipient/chunks", ts.handleGetChunks)
 	mux.HandleFunc("POST /api/v1/peers/{sourcePeerID}/chunk-reports", ts.handleReportChunk)
-	mux.HandleFunc("POST /api/v1/peers/{peerID}/signals", ts.handleSendSignal)
-	mux.HandleFunc("GET /api/v1/peers/{peerID}/signals", ts.handlePollSignals)
 	mux.HandleFunc("POST /api/v1/chunks/read", ts.handleReadChunk)
 	mux.HandleFunc("DELETE /api/v1/recipient/{recipientID}/chunks/{fileID}", ts.handleDeleteChunksByRecipient)
 	mux.HandleFunc("GET /api/v1/keys/{login}", ts.handleGetByKey)
-	mux.HandleFunc("/api/v1/ws", ts.handleWebSocket)
-	ts.srv = httptest.NewServer(mux)
+	ts.srv = rnstest.NewServer(mux)
 	return ts
 }
 
 func (ts *testMuninnServer) URL() string { return ts.srv.URL }
 func (ts *testMuninnServer) Close()      { ts.srv.Close() }
-
-func (ts *testMuninnServer) writeWebSocket(conn *websocket.Conn, data []byte) error {
-	ts.wsWriteMu.Lock()
-	defer ts.wsWriteMu.Unlock()
-	return conn.WriteMessage(websocket.TextMessage, data)
-}
 
 func (ts *testMuninnServer) handleRegister(w http.ResponseWriter, r *http.Request) {
 	var req muninn.RegisterRequest
@@ -315,6 +278,11 @@ func (ts *testMuninnServer) handleRegister(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	ts.mu.Lock()
+	if old := ts.peers[req.ID]; old != nil && old.SignatureKey != req.SignatureKey {
+		ts.mu.Unlock()
+		http.Error(w, "registered signing key cannot be replaced", http.StatusConflict)
+		return
+	}
 	key := req.Login + ":" + req.SignatureKey
 	ts.peers[req.ID] = &muninn.Peer{
 		ID:            req.ID,
@@ -375,6 +343,11 @@ func (ts *testMuninnServer) handleGet(w http.ResponseWriter, r *http.Request) {
 func (ts *testMuninnServer) handleDelete(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
 	ts.mu.Lock()
+	if p := ts.peers[id]; p != nil {
+		if record := ts.peers[p.Key()]; record != nil && record.ID == id {
+			delete(ts.peers, p.Key())
+		}
+	}
 	delete(ts.peers, id)
 	ts.mu.Unlock()
 	w.WriteHeader(http.StatusNoContent)
@@ -533,189 +506,33 @@ func (ts *testMuninnServer) handleGetByKey(w http.ResponseWriter, r *http.Reques
 	json.NewEncoder(w).Encode(result)
 }
 
-func (ts *testMuninnServer) handleWebSocket(w http.ResponseWriter, r *http.Request) {
-	conn, err := ts.upgrader.Upgrade(w, r, nil)
-	if err != nil {
-		return
-	}
-
-	peerID := r.URL.Query().Get("peer_id")
-
-	ts.wsMu.Lock()
-	ts.wsConns[peerID] = conn
-	ts.wsMu.Unlock()
-	ts.mu.Lock()
-	signals := ts.signals[peerID]
-	ts.mu.Unlock()
-	for _, sig := range signals {
-		notif := map[string]any{
-			"method": "incoming_signal",
-			"params": map[string]string{
-				"from": sig.From,
-				"type": sig.Type,
-				"data": sig.Data,
-			},
-		}
-		notifData, _ := json.Marshal(notif)
-		ts.writeWebSocket(conn, notifData)
-	}
-
-	defer func() {
-		ts.wsMu.Lock()
-		delete(ts.wsConns, peerID)
-		ts.wsMu.Unlock()
-		conn.Close()
-	}()
-
-	for {
-		_, data, err := conn.ReadMessage()
-		if err != nil {
-			return
-		}
-
-		var rpcReq struct {
-			ID     string          `json:"id"`
-			Method string          `json:"method"`
-			Params json.RawMessage `json:"params"`
-		}
-		if err := json.Unmarshal(data, &rpcReq); err != nil {
-			continue
-		}
-
-		switch rpcReq.Method {
-		case "connect_to_peer":
-			var params struct {
-				TargetID string `json:"target_id"`
-				Offer    string `json:"offer"`
-			}
-			if err := json.Unmarshal(rpcReq.Params, &params); err != nil {
-				continue
-			}
-
-			resp := map[string]any{"id": rpcReq.ID, "result": map[string]string{"status": "relayed"}}
-			respData, _ := json.Marshal(resp)
-			ts.writeWebSocket(conn, respData)
-
-			ts.wsMu.Lock()
-			targetConn, ok := ts.wsConns[params.TargetID]
-			ts.wsMu.Unlock()
-			if ok {
-				notif := map[string]any{
-					"method": "incoming_signal",
-					"params": map[string]string{
-						"from": peerID,
-						"type": "offer",
-						"data": params.Offer,
-					},
-				}
-				notifData, _ := json.Marshal(notif)
-				ts.writeWebSocket(targetConn, notifData)
-			} else {
-				ts.mu.Lock()
-				ts.signals[params.TargetID] = append(ts.signals[params.TargetID], muninn.Signal{From: peerID, Type: "offer", Data: params.Offer})
-				ts.mu.Unlock()
-			}
-
-		case "signal_relay":
-			var params struct {
-				TargetID string `json:"target_id"`
-				From     string `json:"from"`
-				Type     string `json:"type"`
-				Data     string `json:"data"`
-			}
-			if err := json.Unmarshal(rpcReq.Params, &params); err != nil {
-				continue
-			}
-
-			resp := map[string]any{"id": rpcReq.ID, "result": map[string]string{"status": "relayed"}}
-			respData, _ := json.Marshal(resp)
-			ts.writeWebSocket(conn, respData)
-
-			ts.wsMu.Lock()
-			targetConn, ok := ts.wsConns[params.TargetID]
-			ts.wsMu.Unlock()
-			if ok {
-				notif := map[string]any{
-					"method": "incoming_signal",
-					"params": map[string]string{
-						"from": params.From,
-						"type": params.Type,
-						"data": params.Data,
-					},
-				}
-				notifData, _ := json.Marshal(notif)
-				ts.writeWebSocket(targetConn, notifData)
-			} else {
-				ts.mu.Lock()
-				ts.signals[params.TargetID] = append(ts.signals[params.TargetID], muninn.Signal{From: params.From, Type: params.Type, Data: params.Data})
-				ts.mu.Unlock()
-			}
-
-		default:
-			resp := map[string]any{"id": rpcReq.ID, "error": "unknown method"}
-			respData, _ := json.Marshal(resp)
-			ts.writeWebSocket(conn, respData)
-		}
-	}
+func directoryClient(address string) *muninn.Client {
+	c := muninn.NewClient(address)
+	c.UseRNS(rnstest.Directory{})
+	return c
 }
-
-func (ts *testMuninnServer) handleSendSignal(w http.ResponseWriter, r *http.Request) {
-	peerID := r.PathValue("peerID")
-	var sig muninn.Signal
-	if err := json.NewDecoder(r.Body).Decode(&sig); err != nil {
-		http.Error(w, err.Error(), http.StatusBadRequest)
-		return
-	}
-	ts.mu.Lock()
-	ts.signals[peerID] = append(ts.signals[peerID], sig)
-	ts.mu.Unlock()
-	ts.wsMu.Lock()
-	targetConn, ok := ts.wsConns[peerID]
-	ts.wsMu.Unlock()
-	if ok {
-		notif := map[string]any{
-			"method": "incoming_signal",
-			"params": map[string]string{
-				"from": sig.From,
-				"type": sig.Type,
-				"data": sig.Data,
-			},
-		}
-		notifData, _ := json.Marshal(notif)
-		ts.writeWebSocket(targetConn, notifData)
-	}
-	w.WriteHeader(http.StatusNoContent)
-}
-
-func (ts *testMuninnServer) handlePollSignals(w http.ResponseWriter, r *http.Request) {
-	peerID := r.PathValue("peerID")
-	ts.mu.Lock()
-	sigs := ts.signals[peerID]
-	delete(ts.signals, peerID)
-	ts.mu.Unlock()
-	if sigs == nil {
-		sigs = []muninn.Signal{}
-	}
-	json.NewEncoder(w).Encode(sigs)
+func newPeer(name string, directory *muninn.Client, dbPath string) (*messenger.Messenger, error) {
+	// Each peer owns a separate endpoint, even when sharing a directory.
+	return messenger.New(name, muninn.NewClient(directory.BaseURL()), dbPath, messenger.WithRNSNetwork(rnstest.NewEndpoint(dbPath)))
 }
 
 func TestThreeUserOfflineWithStoragePeer(t *testing.T) {
 	mn := newTestMuninnServer()
 	defer mn.Close()
 
-	mc := muninn.NewClient(mn.URL())
+	mc := directoryClient(mn.URL())
 
-	alice, err := messenger.New("alice", mc, t.TempDir()+"/alice.db")
+	alice, err := newPeer("alice", mc, t.TempDir()+"/alice.db")
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer alice.Shutdown()
-	bob, err := messenger.New("bob", mc, t.TempDir()+"/bob.db")
+	bob, err := newPeer("bob", mc, t.TempDir()+"/bob.db")
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer bob.Shutdown()
-	charley, err := messenger.New("charley", mc, t.TempDir()+"/charley.db")
+	charley, err := newPeer("charley", mc, t.TempDir()+"/charley.db")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -761,18 +578,12 @@ func TestThreeUserOfflineWithStoragePeer(t *testing.T) {
 		t.Logf("injected chunk %s/%d from alice -> charley", rec.FileID, rec.ChunkIndex)
 
 		chunkHash := chunk.RegisteredHash(data)
-		body := fmt.Sprintf(`{"sender_id":"%s","recipient_id":"%s","hash":"%s","signature":"","peer_id":"charley"}`, alice.Key, bob.Key, chunkHash)
-		url := fmt.Sprintf("%s/api/v1/files/%s/chunks/%d", mn.URL(), rec.FileID, rec.ChunkIndex)
-		req, err := http.NewRequest(http.MethodPut, url, bytes.NewReader([]byte(body)))
+		err := mc.RegisterChunk(context.Background(), rec.FileID, rec.ChunkIndex, muninn.RegisterChunkRequest{
+			SenderID: alice.Key, RecipientID: bob.Key, Hash: chunkHash, PeerID: charley.ID,
+		})
 		if err != nil {
 			t.Fatal(err)
 		}
-		req.Header.Set("Content-Type", "application/json")
-		resp, err := http.DefaultClient.Do(req)
-		if err != nil {
-			t.Fatal(err)
-		}
-		resp.Body.Close()
 		t.Logf("registered charley as storage peer for chunk %s/%d", rec.FileID, rec.ChunkIndex)
 	}
 
@@ -784,7 +595,7 @@ func TestThreeUserOfflineWithStoragePeer(t *testing.T) {
 
 	charleyRecords := 0
 	for _, rec := range records2 {
-		if rec.PeerID == "charley" {
+		if rec.PeerID == charley.ID {
 			charleyRecords++
 			data, ok := charley.StoredChunkData(rec.FileID, rec.ChunkIndex)
 			if !ok {
@@ -832,12 +643,11 @@ func TestThreeUserOfflineWithStoragePeer(t *testing.T) {
 func TestEquivalentPeersConnectAndReplicateMessagesAtStartup(t *testing.T) {
 	mn := newTestMuninnServer()
 	defer mn.Close()
-	mc := muninn.NewClient(mn.URL())
+	mc := directoryClient(mn.URL())
 
 	primaryDB := filepath.Join(t.TempDir(), "primary.db")
 	replicaDB := filepath.Join(t.TempDir(), "replica.db")
-	primary, err := messenger.New("alice", mc, primaryDB,
-		messenger.WithICEServers(iceServers()), messenger.WithPoll())
+	primary, err := newPeer("alice", mc, primaryDB)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -848,8 +658,19 @@ func TestEquivalentPeersConnectAndReplicateMessagesAtStartup(t *testing.T) {
 		t.Fatal(err)
 	}
 	seedReplicaDatabase(t, replicaDB, "alice", "alice-replica", string(keysJSON))
-	replica, err := messenger.New("alice", mc, replicaDB,
-		messenger.WithICEServers(iceServers()), messenger.WithPoll())
+	// RNS starts reconciliation immediately. Seed both histories before
+	// opening the second device, so the first checkpoint includes them.
+	base := time.Now().UTC().Add(-time.Minute)
+	seedStateSyncMessage(t, primaryDB, messenger.ChatMessage{
+		From: "alice", ChatID: "shared-chat", Text: "from primary",
+		Timestamp: base, MsgID: "primary-only",
+	}, primary.Key, "alice")
+	seedStateSyncMessage(t, replicaDB, messenger.ChatMessage{
+		From: "alice", ChatID: "shared-chat", Text: "from replica",
+		Timestamp: base.Add(time.Second), MsgID: "replica-only",
+	}, primary.Key, "alice")
+
+	replica, err := newPeer("alice", mc, replicaDB)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -860,16 +681,6 @@ func TestEquivalentPeersConnectAndReplicateMessagesAtStartup(t *testing.T) {
 	if primary.ID == replica.ID {
 		t.Fatalf("replica endpoints share physical peer id %q", primary.ID)
 	}
-
-	base := time.Now().UTC().Add(-time.Minute)
-	seedStateSyncMessage(t, primaryDB, messenger.ChatMessage{
-		From: "alice", ChatID: "shared-chat", Text: "from primary",
-		Timestamp: base, MsgID: "primary-only",
-	}, primary.Key, "alice")
-	seedStateSyncMessage(t, replicaDB, messenger.ChatMessage{
-		From: "alice", ChatID: "shared-chat", Text: "from replica",
-		Timestamp: base.Add(time.Second), MsgID: "replica-only",
-	}, replica.Key, "alice")
 
 	if err := primary.Register(); err != nil {
 		t.Fatalf("register primary: %v", err)
@@ -898,7 +709,7 @@ func TestEquivalentPeersConnectAndReplicateMessagesAtStartup(t *testing.T) {
 		t.Fatalf("replica has %d synchronized messages, want 2: %#v", len(replicaMessages), replicaMessages)
 	}
 	if !primary.IsPeerConnected(replica.ID) || !replica.IsPeerConnected(primary.ID) {
-		t.Fatal("equivalent peers did not keep an automatically established WebRTC connection")
+		t.Fatal("equivalent peers did not keep an automatically established RNS connection")
 	}
 
 	deadline = time.Now().Add(5 * time.Second)
@@ -967,19 +778,19 @@ func TestFileSendAndReceive(t *testing.T) {
 	mn := newTestMuninnServer()
 	defer mn.Close()
 
-	mc := muninn.NewClient(mn.URL())
+	mc := directoryClient(mn.URL())
 
-	alice, err := messenger.New("alice", mc, t.TempDir()+"/alice.db")
+	alice, err := newPeer("alice", mc, t.TempDir()+"/alice.db")
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer alice.Shutdown()
-	bob, err := messenger.New("bob", mc, t.TempDir()+"/bob.db")
+	bob, err := newPeer("bob", mc, t.TempDir()+"/bob.db")
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer bob.Shutdown()
-	charley, err := messenger.New("charley", mc, t.TempDir()+"/charley.db")
+	charley, err := newPeer("charley", mc, t.TempDir()+"/charley.db")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1107,18 +918,14 @@ func TestGroupChatFlow(t *testing.T) {
 	mn := newTestMuninnServer()
 	defer mn.Close()
 
-	mc := muninn.NewClient(mn.URL())
+	mc := directoryClient(mn.URL())
 
-	alice, err := messenger.New("alice", mc, t.TempDir()+"/alice.db",
-		messenger.WithICEServers(iceServers()),
-		messenger.WithPoll())
+	alice, err := newPeer("alice", mc, t.TempDir()+"/alice.db")
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer alice.Shutdown()
-	bob, err := messenger.New("bob", mc, t.TempDir()+"/bob.db",
-		messenger.WithICEServers(iceServers()),
-		messenger.WithPoll())
+	bob, err := newPeer("bob", mc, t.TempDir()+"/bob.db")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1147,7 +954,7 @@ func TestGroupChatFlow(t *testing.T) {
 		time.Sleep(200 * time.Millisecond)
 	}
 	if !connected {
-		t.Fatal("WebRTC not established")
+		t.Fatal("RNS not established")
 	}
 	time.Sleep(2 * time.Second)
 
@@ -1280,18 +1087,14 @@ func TestGroupFileSendAndReceive(t *testing.T) {
 	mn := newTestMuninnServer()
 	defer mn.Close()
 
-	mc := muninn.NewClient(mn.URL())
+	mc := directoryClient(mn.URL())
 
-	alice, err := messenger.New("alice", mc, t.TempDir()+"/alice.db",
-		messenger.WithICEServers(iceServers()),
-		messenger.WithPoll())
+	alice, err := newPeer("alice", mc, t.TempDir()+"/alice.db")
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer alice.Shutdown()
-	bob, err := messenger.New("bob", mc, t.TempDir()+"/bob.db",
-		messenger.WithICEServers(iceServers()),
-		messenger.WithPoll())
+	bob, err := newPeer("bob", mc, t.TempDir()+"/bob.db")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1490,33 +1293,29 @@ func TestGroupFileSendAndReceive(t *testing.T) {
 	t.Logf("OK: group file sent and received, msgID=%s, file=%s, content=%q", delivered.MsgID, delivered.Files[0].Filename, content)
 }
 
-func TestFirstMessageEstablishesWebRTC(t *testing.T) {
+func TestFirstMessageEstablishesRNS(t *testing.T) {
 	for _, restart := range []bool{false, true} {
 		name := "current session"
 		if restart {
 			name = "restored contact after restart"
 		}
-		t.Run(name, func(t *testing.T) { testFirstMessageEstablishesWebRTC(t, restart) })
+		t.Run(name, func(t *testing.T) { testFirstMessageEstablishesRNS(t, restart) })
 	}
 }
 
-func testFirstMessageEstablishesWebRTC(t *testing.T, restart bool) {
+func testFirstMessageEstablishesRNS(t *testing.T, restart bool) {
 	mn := newTestMuninnServer()
 	defer mn.Close()
 
-	mc := muninn.NewClient(mn.URL())
+	mc := directoryClient(mn.URL())
 
 	aliceDB := t.TempDir() + "/alice.db"
-	alice, err := messenger.New("alice", mc, aliceDB,
-		messenger.WithICEServers(iceServers()),
-		messenger.WithPoll())
+	alice, err := newPeer("alice", mc, aliceDB)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer alice.Shutdown()
-	bob, err := messenger.New("bob", mc, t.TempDir()+"/bob.db",
-		messenger.WithICEServers(iceServers()),
-		messenger.WithPoll())
+	bob, err := newPeer("bob", mc, t.TempDir()+"/bob.db")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1535,8 +1334,7 @@ func testFirstMessageEstablishesWebRTC(t *testing.T, restart bool) {
 	time.Sleep(100 * time.Millisecond)
 	if restart {
 		alice.Shutdown()
-		alice, err = messenger.New("alice", mc, aliceDB,
-			messenger.WithICEServers(iceServers()), messenger.WithPoll())
+		alice, err = newPeer("alice", mc, aliceDB)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -1549,38 +1347,38 @@ func testFirstMessageEstablishesWebRTC(t *testing.T, restart bool) {
 	msgCh := bob.SubscribeMessages()
 	defer bob.UnsubscribeMessages(msgCh)
 
-	err = alice.SendMessageSync(bob.Key, "hello via webrtc", nil, 604800)
+	err = alice.SendMessageSync(bob.Key, "hello via RNS", nil, 604800)
 	if err != nil {
 		t.Fatal(err)
 	}
 
 	deadline := time.Now().Add(10 * time.Second)
 	var delivered messenger.ChatMessage
-	gotViaWebRTC := false
+	gotViaRNS := false
 	for time.Now().Before(deadline) {
 		select {
 		case msg := <-msgCh:
 			delivered = msg
-			gotViaWebRTC = true
+			gotViaRNS = true
 		default:
 		}
-		if gotViaWebRTC {
+		if gotViaRNS {
 			break
 		}
 		time.Sleep(100 * time.Millisecond)
 	}
 
-	if !gotViaWebRTC {
-		t.Fatal("bob did not receive the first message after it established WebRTC")
+	if !gotViaRNS {
+		t.Fatal("bob did not receive the first message after it established RNS")
 	}
 	if !alice.IsPeerConnected(bob.ID) || !bob.IsPeerConnected(alice.ID) {
-		t.Fatal("first message did not leave an open data channel between alice and bob")
+		t.Fatal("first message did not leave an open RNS Link between alice and bob")
 	}
 
 	if delivered.From != "alice" {
 		t.Fatalf("message from wrong sender: got %q, want alice", delivered.From)
 	}
-	if delivered.Text != "hello via webrtc" {
+	if delivered.Text != "hello via RNS" {
 		t.Fatalf("message text mismatch: got %q", delivered.Text)
 	}
 	if delivered.MsgID == "" {
@@ -1599,26 +1397,24 @@ func testFirstMessageEstablishesWebRTC(t *testing.T, restart bool) {
 		t.Fatal("delivered message not found in bob.GetMessages(\"alice\")")
 	}
 
-	t.Logf("OK: first message established WebRTC and was delivered, id=%s", delivered.MsgID)
+	t.Logf("OK: first message established RNS and was delivered, id=%s", delivered.MsgID)
 }
 
 func TestReloginFlow(t *testing.T) {
 	mn := newTestMuninnServer()
 	defer mn.Close()
 
-	mc := muninn.NewClient(mn.URL())
+	mc := directoryClient(mn.URL())
 
 	aliceDB := t.TempDir() + "/alice.db"
 	bobDB := t.TempDir() + "/bob.db"
 
-	alice, err := messenger.New("alice", mc, aliceDB, messenger.WithICEServers(iceServers()),
-		messenger.WithPoll())
+	alice, err := newPeer("alice", mc, aliceDB)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer alice.Shutdown()
-	bob, err := messenger.New("bob", mc, bobDB, messenger.WithICEServers(iceServers()),
-		messenger.WithPoll())
+	bob, err := newPeer("bob", mc, bobDB)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1648,7 +1444,7 @@ func TestReloginFlow(t *testing.T) {
 		time.Sleep(200 * time.Millisecond)
 	}
 	if !connected {
-		t.Fatal("WebRTC not established between alice and bob for relogin")
+		t.Fatal("RNS not established between alice and bob for relogin")
 	}
 	time.Sleep(2 * time.Second)
 
@@ -1779,13 +1575,23 @@ func TestReloginFlow(t *testing.T) {
 		if sig == "" {
 			t.Fatal("empty signature generated")
 		}
-		t.Logf("generated signature: %s", sig)
 
 		err = bob.ApplyReloginSignature(sig)
 		if err != nil {
 			t.Fatalf("relogin failed: %v", err)
 		}
 
+		deadline := time.Now().Add(3 * time.Second)
+		for {
+			registered, getErr := mc.Get(context.Background(), bob.ID)
+			if getErr == nil && registered.Key() == alice.Key && bob.IsMuninnConnected() {
+				break
+			}
+			if time.Now().After(deadline) {
+				t.Fatal("device did not re-register with the transferred account")
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
 		bobKeysAfter, err := keysJSONFromDB(t, bobDB)
 		if err != nil {
 			t.Fatal(err)
@@ -1880,16 +1686,14 @@ func TestFailedChunkRetry(t *testing.T) {
 	mn := newTestMuninnServer()
 	defer mn.Close()
 
-	mc := muninn.NewClient(mn.URL())
+	mc := directoryClient(mn.URL())
 
-	alice, err := messenger.New("alice", mc, t.TempDir()+"/alice.db", messenger.WithICEServers(iceServers()),
-		messenger.WithPoll())
+	alice, err := newPeer("alice", mc, t.TempDir()+"/alice.db")
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer alice.Shutdown()
-	bob, err := messenger.New("bob", mc, t.TempDir()+"/bob.db", messenger.WithICEServers(iceServers()),
-		messenger.WithPoll())
+	bob, err := newPeer("bob", mc, t.TempDir()+"/bob.db")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1923,7 +1727,7 @@ func TestFailedChunkRetry(t *testing.T) {
 
 	msgs := bob.GetMessages(alice.Key)
 	if len(msgs) > 0 {
-		t.Logf("message delivered via WebRTC before retry, id=%s", msgs[len(msgs)-1].MsgID)
+		t.Logf("message delivered via RNS before retry, id=%s", msgs[len(msgs)-1].MsgID)
 		return
 	}
 	if len(records) == 0 {
@@ -1936,7 +1740,7 @@ func TestFailedChunkRetry(t *testing.T) {
 
 	msgs = bob.GetMessages(alice.Key)
 	if len(msgs) > 0 {
-		t.Logf("message delivered via WebRTC before retry, id=%s", msgs[len(msgs)-1].MsgID)
+		t.Logf("message delivered via RNS before retry, id=%s", msgs[len(msgs)-1].MsgID)
 		return
 	}
 
@@ -1945,16 +1749,16 @@ func TestFailedChunkRetry(t *testing.T) {
 		time.Sleep(150 * time.Millisecond)
 		msgs = bob.GetMessages(alice.Key)
 		if len(msgs) > 0 {
-			t.Logf("message delivered via WebRTC async, id=%s", msgs[len(msgs)-1].MsgID)
+			t.Logf("message delivered via RNS async, id=%s", msgs[len(msgs)-1].MsgID)
 			return
 		}
 	}
 
-	// Wait a bit more for possible async WebRTC delivery
+	// Wait a bit more for possible async RNS delivery
 	for i := 0; i < 10; i++ {
 		msgs = bob.GetMessages(alice.Key)
 		if len(msgs) > 0 {
-			t.Logf("message delivered via WebRTC async after retry, id=%s", msgs[len(msgs)-1].MsgID)
+			t.Logf("message delivered via RNS async after retry, id=%s", msgs[len(msgs)-1].MsgID)
 			return
 		}
 		time.Sleep(250 * time.Millisecond)

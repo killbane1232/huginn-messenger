@@ -6,13 +6,14 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/killbane1232/huginn-messenger/internal/protocol"
 	"github.com/killbane1232/huginn-messenger/internal/store"
-	"github.com/killbane1232/huginn-messenger/internal/webrtc"
 )
 
 const SavedMessagesChatID = store.SavedMessagesChatID
 
 func (m *Messenger) prepareSavedMessage(message ChatMessage, filePaths []string) (*outgoingMessage, error) {
+	account := m.account()
 	outgoing := &outgoingMessage{message: message}
 	for _, path := range filePaths {
 		meta, chunks, err := m.prepareFileChunks(path, time.Now().UTC(), 1)
@@ -32,12 +33,12 @@ func (m *Messenger) prepareSavedMessage(message ChatMessage, filePaths []string)
 	}
 	// This transaction stores private file chunks, but never creates outbox rows
 	// or notifications. Normal history replication picks up the message.
-	if err := m.store.QueueOutgoing(msg.MsgID, m.Key, msg.From, SavedMessagesChatID, data, msg.Timestamp, outgoing.chunks); err != nil {
+	if err := m.store.QueueOutgoing(msg.MsgID, account.Key, msg.From, SavedMessagesChatID, data, msg.Timestamp, outgoing.chunks); err != nil {
 		return nil, fmt.Errorf("save private message: %w", err)
 	}
 	m.publishOutgoing(*msg)
 	if len(msg.Files) > 0 {
-		m.queueFileDownloads([]store.ReplicatedMessage{{Login: m.Key, Data: data}}, "", m.Username)
+		m.queueFileDownloads([]store.ReplicatedMessage{{Login: account.Key, Data: data}}, "", account.Username)
 	}
 	return outgoing, nil
 }
@@ -60,7 +61,7 @@ func (m *Messenger) requestSavedFileChunk(ctx context.Context, fileID string, in
 			continue
 		}
 		if m.IsPeerConnected(peerID) {
-			_ = m.rtcManager.SendChunkGet(peerID, webrtc.ChunkGetRequest{FileID: fileID, ChunkIndex: index})
+			_ = m.transport.SendChunkGet(peerID, protocol.ChunkGetRequest{FileID: fileID, ChunkIndex: index})
 		} else if index == 0 {
 			// The regular download worker retries after the connection is ready.
 			m.async.trySubmit(func() { _ = m.ConnectPeer(peerID) })

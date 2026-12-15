@@ -8,7 +8,6 @@ import (
 	"time"
 
 	"github.com/killbane1232/huginn-messenger/internal/messenger"
-	"github.com/killbane1232/huginn-messenger/internal/muninn"
 	"github.com/killbane1232/huginn-messenger/internal/store"
 )
 
@@ -17,8 +16,7 @@ func TestSavedMessagesReplicateWhileConnectedWithoutDelivery(t *testing.T) {
 	t.Cleanup(mn.Close)
 	newClient := func(dbPath string) *messenger.Messenger {
 		t.Helper()
-		m, err := messenger.New("alice", muninn.NewClient(mn.URL()), dbPath,
-			messenger.WithICEServers(nil), messenger.WithPoll())
+		m, err := newPeer("alice", directoryClient(mn.URL()), dbPath)
 		if err != nil {
 			t.Fatal(err)
 		}

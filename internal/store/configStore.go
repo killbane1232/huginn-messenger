@@ -16,7 +16,6 @@ const (
 	ConfigUsername      = "username"
 	ConfigMuninn        = "muninn"
 	ConfigMuninnServers = "muninn_servers"
-	ConfigMuninnICE     = "muninn_ice"
 	ConfigPeerID        = "peer_id"
 	ConfigChunkTTL      = "chunk_ttl"
 	ConfigPeerFlag      = "peer_flag"
@@ -80,12 +79,6 @@ func (s *SQLiteStore) LoadAppConfig() (*config.Config, error) {
 		cfg.PeerID = v
 		hasValue = true
 	}
-	if v, err := s.GetConfigValue(ConfigMuninnICE); err == nil {
-		if err := json.Unmarshal([]byte(v), &cfg.MuninnICE); err != nil {
-			return nil, fmt.Errorf("parse muninn_ice: %w", err)
-		}
-		hasValue = true
-	}
 	if v, err := s.GetConfigValue(ConfigChunkTTL); err == nil {
 		cfg.ChunkTTL = v
 		hasValue = true
@@ -122,13 +115,6 @@ func (s *SQLiteStore) SaveAppConfig(cfg *config.Config) error {
 		return err
 	}
 	if err := s.SetConfigValue(ConfigMuninnServers, string(servers)); err != nil {
-		return err
-	}
-	profiles, err := json.Marshal(cfg.MuninnICE)
-	if err != nil {
-		return err
-	}
-	if err := s.SetConfigValue(ConfigMuninnICE, string(profiles)); err != nil {
 		return err
 	}
 	if cfg.PeerID != "" {

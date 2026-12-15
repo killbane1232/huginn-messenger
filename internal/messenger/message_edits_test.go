@@ -16,8 +16,8 @@ import (
 
 func editTestPair(t *testing.T) (*Messenger, *Messenger, *ChatMessage) {
 	t.Helper()
-	sender := newDeliveryTestMessenger(t, "http://127.0.0.1:1")
-	receiver := newDeliveryTestMessenger(t, "http://127.0.0.1:1")
+	sender := newDeliveryTestMessenger(t, "rns://00000000000000000000000000000000")
+	receiver := newDeliveryTestMessenger(t, "rns://00000000000000000000000000000000")
 	sender.Username, sender.Key = "author", "author:"+crypto.EncodeKey(sender.signPublic)
 	sender.async = newAsyncPool(sender.ctx, 0, 1)
 	receiver.async = newAsyncPool(receiver.ctx, 0, 1)

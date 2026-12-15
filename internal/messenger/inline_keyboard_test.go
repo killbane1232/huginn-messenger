@@ -54,10 +54,10 @@ func deliverKeyboardChunks(t *testing.T, sender, receiver *Messenger, id string)
 }
 
 func TestInlineKeyboardEncryptedRoundTripAndHiddenReply(t *testing.T) {
-	bot := newDeliveryTestMessenger(t, "http://127.0.0.1:1")
+	bot := newDeliveryTestMessenger(t, "rns://00000000000000000000000000000000")
 	bot.Username = "bot"
 	bot.Key = "bot:" + crypto.EncodeKey(bot.signPublic)
-	user := newDeliveryTestMessenger(t, "http://127.0.0.1:1")
+	user := newDeliveryTestMessenger(t, "rns://00000000000000000000000000000000")
 	bot.async = newAsyncPool(bot.ctx, 0, 1)
 	user.async = newAsyncPool(user.ctx, 0, 1)
 	rememberKeyboardPeer(t, user, bot)
@@ -143,8 +143,8 @@ func TestInlineKeyboardEncryptedRoundTripAndHiddenReply(t *testing.T) {
 }
 
 func TestGroupCallbackGoesPrivatelyToButtonAuthor(t *testing.T) {
-	user := newDeliveryTestMessenger(t, "http://127.0.0.1:1")
-	bot := newDeliveryTestMessenger(t, "http://127.0.0.1:1")
+	user := newDeliveryTestMessenger(t, "rns://00000000000000000000000000000000")
+	bot := newDeliveryTestMessenger(t, "rns://00000000000000000000000000000000")
 	bot.Username = "bot"
 	bot.Key = "bot:" + crypto.EncodeKey(bot.signPublic)
 	user.async = newAsyncPool(user.ctx, 0, 1)
@@ -173,8 +173,8 @@ func TestGroupCallbackGoesPrivatelyToButtonAuthor(t *testing.T) {
 }
 
 func TestKeyboardSurvivesFailedSendAndRetry(t *testing.T) {
-	m := newDeliveryTestMessenger(t, "http://127.0.0.1:1")
-	peer := newDeliveryTestMessenger(t, "http://127.0.0.1:1")
+	m := newDeliveryTestMessenger(t, "rns://00000000000000000000000000000000")
+	peer := newDeliveryTestMessenger(t, "rns://00000000000000000000000000000000")
 	m.async = newAsyncPool(m.ctx, 0, 1)
 	if err := m.SendMessageWithMarkup(peer.Key, "Choose", nil, 123, keyboardFixture()); err != nil {
 		t.Fatal(err)

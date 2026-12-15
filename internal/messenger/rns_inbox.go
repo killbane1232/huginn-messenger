@@ -20,6 +20,7 @@ func (m *Messenger) wakeRNS() {
 }
 
 func (m *Messenger) inboxRecipients() ([]muninn.InboxRecipient, error) {
+	account := m.account()
 	groups, err := m.store.GetGroupChats()
 	if err != nil {
 		return nil, err
@@ -28,7 +29,7 @@ func (m *Messenger) inboxRecipients() ([]muninn.InboxRecipient, error) {
 		proof := ed25519.Sign(private, []byte("huginn/inbox/v1\n"+m.ID+"\n"+key))
 		return muninn.InboxRecipient{Key: key, Proof: base64.StdEncoding.EncodeToString(proof)}
 	}
-	recipients := []muninn.InboxRecipient{sign(m.Key, m.signPrivate)}
+	recipients := []muninn.InboxRecipient{sign(account.Key, account.signPrivate)}
 	for _, group := range groups {
 		key, err := base64.StdEncoding.DecodeString(group.SignPrivate)
 		if err != nil || len(key) != ed25519.PrivateKeySize {
@@ -78,7 +79,11 @@ func (m *Messenger) rnsInboxLoop() {
 		m.setRNSConnected(err == nil)
 		if err != nil {
 			log.Printf("RNS inbox: %v", err)
-			m.selectMuninnAfterDisconnect()
+			if m.selectMuninnAfterDisconnect() && delay == peerHeartbeatInterval {
+				// Try one immediate reconciliation after failover. If both
+				// directories fail, retain the normal outage backoff.
+				m.wakeRNS()
+			}
 			cursor, recipientSet = "", ""
 			// Bound traffic during an outage. A network-change event bypasses the
 			// wait, while successful recovery restores the normal safety cadence.
@@ -96,10 +101,8 @@ func (m *Messenger) rnsInboxLoop() {
 }
 
 func (m *Messenger) reconcileRNSInbox(cursor, recipientSet *string, unsupportedUntil, lastSweep *time.Time) error {
-	if !m.isCurrentPeerRegistered() {
-		if err := m.Register(); err != nil {
-			return err
-		}
+	if err := m.EnsureRegistered(); err != nil {
+		return err
 	}
 	recipients, err := m.inboxRecipients()
 	if err != nil {

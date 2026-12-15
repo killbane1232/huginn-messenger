@@ -11,7 +11,7 @@ const (
 )
 
 // asyncPool bounds expensive background work while keeping short bursts away
-// from network and WebRTC callback goroutines.
+// from RNS callback goroutines.
 type asyncPool struct {
 	ctx  context.Context
 	jobs chan func()

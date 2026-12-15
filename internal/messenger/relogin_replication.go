@@ -10,17 +10,15 @@ import (
 	"io"
 	"log"
 	"strings"
-	"time"
 
 	"github.com/google/uuid"
+	"github.com/killbane1232/huginn-messenger/internal/protocol"
 	"github.com/killbane1232/huginn-messenger/internal/store"
-	"github.com/killbane1232/huginn-messenger/internal/webrtc"
 )
 
 const (
-	reloginSnapshotVersion   = 1
-	reloginChunkSize         = 32 * 1024
-	reloginMaxBufferedAmount = 512 * 1024
+	reloginSnapshotVersion = 1
+	reloginChunkSize       = 32 * 1024
 )
 
 type reloginResult struct {
@@ -102,26 +100,7 @@ func decodeReloginReplica(compressed []byte) (store.ReplicationSnapshot, error) 
 	return snapshot, nil
 }
 
-func (m *Messenger) waitForReloginSendCapacity(peerID string) error {
-	ticker := time.NewTicker(10 * time.Millisecond)
-	defer ticker.Stop()
-	for {
-		amount, connected := m.rtcManager.BufferedAmount(peerID)
-		if !connected {
-			return fmt.Errorf("data channel closed")
-		}
-		if amount <= reloginMaxBufferedAmount {
-			return nil
-		}
-		select {
-		case <-ticker.C:
-		case <-m.ctx.Done():
-			return m.ctx.Err()
-		}
-	}
-}
-
-func (m *Messenger) acceptReloginResponse(peerID string, response webrtc.ReloginResponse) {
+func (m *Messenger) acceptReloginResponse(peerID string, response protocol.ReloginResponse) {
 	m.reloginMu.Lock()
 	transfer := m.reloginTransfer
 	if transfer == nil || transfer.expectedPeerID != peerID || transfer.completed {
@@ -155,7 +134,7 @@ func (m *Messenger) acceptReloginResponse(peerID string, response webrtc.Relogin
 	m.reloginMu.Unlock()
 }
 
-func (m *Messenger) acceptReloginChunk(peerID string, chunk webrtc.ReloginChunk) {
+func (m *Messenger) acceptReloginChunk(peerID string, chunk protocol.ReloginChunk) {
 	m.reloginMu.Lock()
 	transfer := m.reloginTransfer
 	if transfer == nil || transfer.expectedPeerID != peerID || transfer.transferID != chunk.TransferID || transfer.completed {
@@ -199,10 +178,6 @@ func (m *Messenger) finishReloginTransfer(transfer *reloginTransferState) {
 	}
 	snapshot, err := decodeReloginReplica(compressed)
 	if err != nil {
-		m.completeReloginTransfer(transfer, reloginResult{err: err})
-		return
-	}
-	if err := m.store.ImportReplicationSnapshot(snapshot); err != nil {
 		m.completeReloginTransfer(transfer, reloginResult{err: err})
 		return
 	}
@@ -264,6 +239,7 @@ func (m *Messenger) reloadReplicatedPeers() {
 }
 
 func (m *Messenger) queueFileDownloads(messages []store.ReplicatedMessage, sourcePeerID, sourceUsername string) {
+	account := m.account()
 	for _, record := range messages {
 		var message ChatMessage
 		if err := json.Unmarshal(record.Data, &message); err != nil {
@@ -271,7 +247,7 @@ func (m *Messenger) queueFileDownloads(messages []store.ReplicatedMessage, sourc
 		}
 		senderID := record.Login
 		if message.From == sourceUsername || strings.HasPrefix(message.From, sourceUsername+":") {
-			senderID = m.Key
+			senderID = account.Key
 		}
 		for _, file := range message.Files {
 			if file.FileID == "" || file.TotalChunks <= 0 || file.FilePath != "" {
@@ -299,10 +275,11 @@ func (m *Messenger) queueFileDownloads(messages []store.ReplicatedMessage, sourc
 }
 
 func (m *Messenger) resumeFileDownloads() {
+	account := m.account()
 	snapshot, err := m.store.ExportReplicationSnapshot()
 	if err != nil {
 		log.Printf("resume file downloads: %v", err)
 		return
 	}
-	m.queueFileDownloads(snapshot.Messages, "", m.Username)
+	m.queueFileDownloads(snapshot.Messages, "", account.Username)
 }

@@ -1,4 +1,4 @@
-package webrtc
+package transport
 
 import (
 	"context"
@@ -6,22 +6,23 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/killbane1232/huginn-messenger/internal/protocol"
 )
 
-func (m *Manager) storeChunkBatch(peerID string, batch ChunkStoreBatchRequest) {
-	ack := ChunkStoreAck{RequestID: batch.RequestID}
+func (m *Manager) storeChunkBatch(peerID string, batch protocol.ChunkStoreBatchRequest) {
+	ack := protocol.ChunkStoreAck{RequestID: batch.RequestID}
 	for _, req := range batch.Chunks {
-		if err := m.chunkStore(peerID, req); err != nil {
+		if err := m.ChunkStore(peerID, req); err != nil {
 			ack.Error = "chunk storage failed"
 			break
 		}
 	}
 	if batch.RequestID != "" {
-		_ = m.sendEnvelope(peerID, MsgTypeChunkStoreAck, ack)
+		_ = m.sendEnvelope(peerID, protocol.MsgTypeChunkStoreAck, ack)
 	}
 }
 
-func (m *Manager) acceptChunkStoreAck(peerID string, ack ChunkStoreAck) {
+func (m *Manager) acceptChunkStoreAck(peerID string, ack protocol.ChunkStoreAck) {
 	m.chunkAckMu.Lock()
 	defer m.chunkAckMu.Unlock()
 	waiter, ok := m.chunkAcks[ack.RequestID]
@@ -36,14 +37,14 @@ func (m *Manager) acceptChunkStoreAck(peerID string, ack ChunkStoreAck) {
 
 // SendChunkStoreBatchConfirmed succeeds only after the receiving application
 // has committed every chunk. Legacy peers can receive data but cannot confirm it.
-func (m *Manager) SendChunkStoreBatchConfirmed(ctx context.Context, peerID string, batch ChunkStoreBatchRequest) error {
+func (m *Manager) SendChunkStoreBatchConfirmed(ctx context.Context, peerID string, batch protocol.ChunkStoreBatchRequest) error {
 	batch.RequestID = uuid.NewString()
-	waiter := chunkStoreWaiter{peerID: peerID, result: make(chan ChunkStoreAck, 1)}
+	waiter := chunkStoreWaiter{peerID: peerID, result: make(chan protocol.ChunkStoreAck, 1)}
 	m.chunkAckMu.Lock()
 	m.chunkAcks[batch.RequestID] = waiter
 	m.chunkAckMu.Unlock()
 	defer func() { m.chunkAckMu.Lock(); delete(m.chunkAcks, batch.RequestID); m.chunkAckMu.Unlock() }()
-	if err := m.sendEnvelope(peerID, MsgTypeChunkStoreBatch, batch); err != nil {
+	if err := m.sendEnvelope(peerID, protocol.MsgTypeChunkStoreBatch, batch); err != nil {
 		return err
 	}
 	timer := time.NewTimer(5 * time.Second)

@@ -2,18 +2,17 @@ package messenger
 
 import "log"
 
-// Only the reconnect loop calls this, while the WebSocket is disconnected.
 // Health probes are the only requests sent to alternatives.
-func (m *Messenger) selectMuninnAfterDisconnect() {
+func (m *Messenger) selectMuninnAfterDisconnect() bool {
 	changed, err := m.muninnClient.SelectAfterDisconnect(m.ctx)
 	if err != nil {
 		if m.ctx.Err() == nil {
 			log.Printf("select Muninn: %v", err)
 		}
-		return
+		return false
 	}
 	if !changed {
-		return
+		return false
 	}
 	address := m.muninnClient.BaseURL()
 	m.configMu.Lock()
@@ -21,13 +20,13 @@ func (m *Messenger) selectMuninnAfterDisconnect() {
 	if !selectConfiguredMuninn(cfg, address) {
 		// A manual replacement has been saved and is awaiting recreation.
 		m.configMu.Unlock()
-		return
+		return false
 	}
 	m.appConfig = cfg
-	m.applyMuninnICE(cfg, address)
 	if err := m.store.SaveAppConfig(cfg); err != nil {
 		log.Printf("save selected Muninn: %v", err)
 	}
 	m.configMu.Unlock()
 	log.Printf("selected Muninn: %s", address)
+	return true
 }

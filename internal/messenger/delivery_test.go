@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
-	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -17,8 +16,9 @@ import (
 	"github.com/killbane1232/huginn-messenger/internal/config"
 	"github.com/killbane1232/huginn-messenger/internal/crypto"
 	"github.com/killbane1232/huginn-messenger/internal/muninn"
+	"github.com/killbane1232/huginn-messenger/internal/protocol"
+	"github.com/killbane1232/huginn-messenger/internal/rnstest"
 	"github.com/killbane1232/huginn-messenger/internal/store"
-	"github.com/killbane1232/huginn-messenger/internal/webrtc"
 )
 
 func newDeliveryTestMessenger(t *testing.T, endpoint string) *Messenger {
@@ -38,7 +38,7 @@ func newDeliveryTestMessenger(t *testing.T, endpoint string) *Messenger {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	m := &Messenger{ID: "receiver-endpoint", Username: "receiver", Key: "receiver:" + crypto.EncodeKey(pub),
-		store: st, appConfig: &config.Config{DBPath: dbPath}, ctx: ctx, cancel: cancel, muninnClient: muninn.NewClient(endpoint),
+		store: st, appConfig: &config.Config{DBPath: dbPath}, ctx: ctx, cancel: cancel, muninnClient: testClient(endpoint),
 		signPrivate: priv, signPublic: pub, encPrivate: encPriv, encPublic: encPub,
 		peersMap: make(map[string]muninn.Peer), processingMsg: make(map[string]bool)}
 	t.Cleanup(func() { cancel(); m.store.Close() })
@@ -46,7 +46,7 @@ func newDeliveryTestMessenger(t *testing.T, endpoint string) *Messenger {
 }
 
 func TestDeliveryCleanupMustRetainUndeliveredPayload(t *testing.T) {
-	m := newDeliveryTestMessenger(t, "http://127.0.0.1:1")
+	m := newDeliveryTestMessenger(t, "rns://00000000000000000000000000000000")
 	const id = "undelivered-message"
 	if err := m.store.StoreChunk(id, 0, []byte("encrypted payload"), 604800); err != nil {
 		t.Fatal(err)
@@ -64,7 +64,7 @@ func TestDeliveryCleanupMustRetainUndeliveredPayload(t *testing.T) {
 	if err != nil || len(pending) != 1 {
 		t.Fatal("test requires an unplaced outgoing chunk")
 	}
-	data, ok := m.handleChunkGet("recipient", webrtc.ChunkGetRequest{FileID: id, ChunkIndex: 0})
+	data, ok := m.handleChunkGet("recipient", protocol.ChunkGetRequest{FileID: id, ChunkIndex: 0})
 	if !ok || len(data) == 0 {
 		t.Fatal("housekeeping deleted the sender's undelivered payload while pending_chunks still contains it")
 	}
@@ -74,7 +74,7 @@ func TestDeliveryRecoverMuninnWithoutStoragePeers(t *testing.T) {
 	var offline atomic.Bool
 	offline.Store(true)
 	var registrations atomic.Int32
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srv := rnstest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == "POST" && strings.HasSuffix(r.URL.Path, "/chunks") {
 			registrations.Add(1)
 			if offline.Load() {
@@ -116,7 +116,7 @@ func TestDeliveryRecoverMuninnWithoutStoragePeers(t *testing.T) {
 }
 
 func TestDeliveryFileChunksNeedPersistentRetry(t *testing.T) {
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(503) }))
+	srv := rnstest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(503) }))
 	defer srv.Close()
 	m := newDeliveryTestMessenger(t, srv.URL)
 	path := filepath.Join(t.TempDir(), "attachment.txt")
@@ -171,7 +171,7 @@ func TestDeliveryFileChunksNeedPersistentRetry(t *testing.T) {
 
 func TestDeliveryCursorMustRetryTemporarilyUnknownSender(t *testing.T) {
 	var records []muninn.ChunkRecord
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srv := rnstest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		if strings.HasPrefix(r.URL.Path, "/api/v1/files/") {
 			result := []muninn.ChunkRecord{}
@@ -249,10 +249,10 @@ func TestDeliveryCursorMustRetryTemporarilyUnknownSender(t *testing.T) {
 }
 
 func TestDeliveryStorageMustRetainDataOnReportFailure(t *testing.T) {
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(503) }))
+	srv := rnstest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(503) }))
 	defer srv.Close()
 	m := newDeliveryTestMessenger(t, srv.URL)
-	m.handleChunkStore("sender-endpoint", webrtc.ChunkStoreRequest{FileID: "advertised-message", ChunkIndex: 0, Data: []byte("encrypted payload"), SenderID: "sender:key", RecipientID: "recipient:key", Hash: chunk.RegisteredHash([]byte("encrypted payload")), TTLSeconds: 604800})
+	m.handleChunkStore("sender-endpoint", protocol.ChunkStoreRequest{FileID: "advertised-message", ChunkIndex: 0, Data: []byte("encrypted payload"), SenderID: "sender:key", RecipientID: "recipient:key", Hash: chunk.RegisteredHash([]byte("encrypted payload")), TTLSeconds: 604800})
 	data, err := m.store.GetChunk("advertised-message", 0)
 	if err != nil {
 		t.Fatal(err)
@@ -263,7 +263,7 @@ func TestDeliveryStorageMustRetainDataOnReportFailure(t *testing.T) {
 }
 
 func TestDeliveryInvalidSendNeedsAnObservableFailure(t *testing.T) {
-	m := newDeliveryTestMessenger(t, "http://127.0.0.1:1")
+	m := newDeliveryTestMessenger(t, "rns://00000000000000000000000000000000")
 	m.async = newAsyncPool(m.ctx, 1, 4)
 	t.Cleanup(func() { m.cancel(); m.async.wait() })
 	events := m.SubscribeMessages()
@@ -282,5 +282,47 @@ func TestDeliveryInvalidSendNeedsAnObservableFailure(t *testing.T) {
 	}
 	if err == nil && len(events) == 0 && len(pending) == 0 {
 		t.Fatal("SendMessage reports success, but failed worker emits no event and keeps no retry entry")
+	}
+}
+
+func TestFirstRNSMessageNeverCreatesChatForDeviceAddress(t *testing.T) {
+	for _, recoverLookup := range []bool{false, true} {
+		t.Run(strconv.FormatBool(recoverLookup), func(t *testing.T) {
+			const endpoint = "0123456789abcdef0123456789abcdef"
+			var attempts atomic.Int32
+			srv := rnstest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if attempts.Add(1) == 1 || !recoverLookup {
+					w.WriteHeader(503)
+					return
+				}
+				_ = json.NewEncoder(w).Encode(muninn.Peer{ID: endpoint, Login: "alice", SignatureKey: "key"})
+			}))
+			defer srv.Close()
+			m := newDeliveryTestMessenger(t, srv.URL)
+			m.rnsWake = make(chan struct{}, 1)
+			m.peerMessages = make(chan protocol.ChatMessage, 1)
+			seen := m.SubscribeMessages()
+			m.startBackground(m.processPeerMessages)
+			defer func() { m.cancel(); m.backgroundWG.Wait() }()
+			m.peerMessages <- protocol.ChatMessage{From: endpoint, Text: "hello", MsgID: "first"}
+			select {
+			case msg := <-seen:
+				if !recoverLookup || msg.ChatID != "alice:key" {
+					t.Fatalf("incorrect direct delivery: %+v", msg)
+				}
+			case <-m.rnsWake:
+				if recoverLookup {
+					t.Fatal("failed to retry transient lookup")
+				}
+				if exists, _ := m.store.FindMessageById("first"); exists {
+					t.Fatal("unresolved direct message blocked the encrypted copy")
+				}
+			case <-time.After(2 * time.Second):
+				t.Fatal("no lookup result")
+			}
+			if len(m.GetMessages(endpoint)) > 0 {
+				t.Fatal("device address used as chat key")
+			}
+		})
 	}
 }

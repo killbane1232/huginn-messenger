@@ -23,6 +23,12 @@ jobs:
       - if: startsWith(github.ref, 'refs/tags/')
         run: sh scripts/check-rns-release.sh "$GITHUB_REF_NAME"
       - run: go test ./...
+      - name: Check RNS-only runtime dependencies
+        run: |
+          go list -deps . > "$RUNNER_TEMP/core-deps"
+          if grep -E '^github.com/(pion/|gorilla/websocket$)' "$RUNNER_TEMP/core-deps"; then
+            exit 1
+          fi
       - run: go -C third_party/reticulum-go test -race ./pkg/backbone
       - run: go -C third_party/reticulum-go test -race ./pkg/interfaces -run TestHuginn
       - run: go test -race ./internal/rnsnet

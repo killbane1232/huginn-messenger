@@ -3,18 +3,18 @@ package messenger
 import (
 	"encoding/json"
 	"net/http"
-	"net/http/httptest"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/killbane1232/huginn-messenger/internal/muninn"
+	"github.com/killbane1232/huginn-messenger/internal/rnstest"
 )
 
 func TestSearchPeersDoesNotDiscoverRemotePeers(t *testing.T) {
 	var requests atomic.Int32
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+	srv := rnstest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		requests.Add(1)
 		_ = json.NewEncoder(w).Encode([]muninn.Peer{{Login: "remote-alice", SignatureKey: "remote"}})
 	}))
@@ -63,7 +63,7 @@ func TestSearchPeersDoesNotDiscoverRemotePeers(t *testing.T) {
 func TestSharedPeerKeyResolvesExactlyAndBecomesSearchable(t *testing.T) {
 	var listRequests, keyRequests atomic.Int32
 	const key = "new-contact:shared-signature"
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srv := rnstest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/api/v1/peers" {
 			listRequests.Add(1)
 			http.Error(w, "directory enumeration disabled", http.StatusForbidden)

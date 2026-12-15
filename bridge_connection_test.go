@@ -3,47 +3,35 @@ package main
 import (
 	"encoding/json"
 	"net/http"
-	"net/http/httptest"
 	"path/filepath"
 	"sync/atomic"
 	"testing"
 	"time"
 
-	"github.com/gorilla/websocket"
 	"github.com/killbane1232/huginn-messenger/internal/messenger"
 	"github.com/killbane1232/huginn-messenger/internal/muninn"
+	"github.com/killbane1232/huginn-messenger/internal/rnstest"
 )
 
-func TestConnectionEventsFollowWebSocket(t *testing.T) {
+func TestConnectionEventsFollowRNSInbox(t *testing.T) {
 	t.Parallel()
 	var allowConnection atomic.Bool
-	var connection atomic.Pointer[websocket.Conn]
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	server := rnstest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
-		case "/health":
-			_, _ = w.Write([]byte(`{"status":"ok"}`))
-		case "/api/v1/ws":
+		case "/api/v1/inbox/watch":
 			if !allowConnection.Load() {
-				http.Error(w, "offline", http.StatusServiceUnavailable)
+				w.WriteHeader(503)
 				return
 			}
-			conn, err := (&websocket.Upgrader{}).Upgrade(w, r, nil)
-			if err != nil {
-				return
-			}
-			defer conn.Close()
-			connection.Store(conn)
-			for {
-				if _, _, err := conn.ReadMessage(); err != nil {
-					return
-				}
-			}
+			_, _ = w.Write([]byte(`{"cursor":"ok"}`))
+		case "/api/v1/peers":
+			w.WriteHeader(201)
 		default:
-			_, _ = w.Write([]byte(`[]`))
+			_, _ = w.Write([]byte("[]"))
 		}
 	}))
 	t.Cleanup(server.Close)
-	m, err := messenger.New("alice", muninn.NewClient(server.URL), filepath.Join(t.TempDir(), "huginn.db"))
+	m, err := messenger.New("alice", muninn.NewClient(server.URL), filepath.Join(t.TempDir(), "huginn.db"), messenger.WithRNSNetwork(rnstest.NewEndpoint(t.Name())))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -79,14 +67,16 @@ func TestConnectionEventsFollowWebSocket(t *testing.T) {
 		}
 	}
 
-	// Healthy HTTP alone must not show a successful signaling connection.
+	// Registration alone does not establish a working inbox.
 	waitForState("connecting")
 	allowConnection.Store(true)
+	m.WakeConnections()
 	waitForState("connected")
 	allowConnection.Store(false)
-	connection.Load().Close()
+	m.WakeConnections()
 	waitForState("connecting")
 	allowConnection.Store(true)
+	m.WakeConnections()
 	waitForState("connected")
 
 	// Opening a screen after connection still gets the current state.

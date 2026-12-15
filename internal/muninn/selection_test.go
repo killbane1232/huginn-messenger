@@ -5,26 +5,23 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
-	"net/http/httptest"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
-	"github.com/gorilla/websocket"
+	"github.com/killbane1232/huginn-messenger/internal/rnstest"
 )
 
 type selectionServer struct {
-	server             *httptest.Server
+	server             *rnstest.Server
 	delay              atomic.Int64
 	healthStatus       atomic.Int32
 	apiStatus          atomic.Int32
 	registrationStatus atomic.Int32
 	healthCalls        atomic.Int32
 	apiCalls           atomic.Int32
-	wsCalls            atomic.Int32
-	wsSignals          atomic.Int32
 	mu                 sync.Mutex
 	registrations      map[string]RegisterRequest
 	holdList           <-chan struct{}
@@ -38,7 +35,7 @@ func newSelectionServer(t *testing.T, latency time.Duration) *selectionServer {
 	s.healthStatus.Store(200)
 	s.apiStatus.Store(200)
 	s.registrationStatus.Store(200)
-	s.server = httptest.NewServer(http.HandlerFunc(s.serve))
+	s.server = rnstest.NewServer(http.HandlerFunc(s.serve))
 	t.Cleanup(s.server.Close)
 	return s
 }
@@ -55,31 +52,6 @@ func (s *selectionServer) serve(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(int(s.healthStatus.Load()))
 		_, _ = w.Write([]byte(`{"status":"ok"}`))
 		return
-	}
-	if r.URL.Path == "/api/v1/ws" {
-		s.mu.Lock()
-		_, registered := s.registrations[r.URL.Query().Get("peer_id")]
-		s.mu.Unlock()
-		if !registered {
-			http.Error(w, "register first", 404)
-			return
-		}
-		conn, err := (&websocket.Upgrader{CheckOrigin: func(*http.Request) bool { return true }}).Upgrade(w, r, nil)
-		if err != nil {
-			return
-		}
-		defer conn.Close()
-		s.wsCalls.Add(1)
-		for {
-			var req rpcRequest
-			if conn.ReadJSON(&req) != nil {
-				return
-			}
-			s.wsSignals.Add(1)
-			if conn.WriteJSON(wsResponse{ID: req.ID, Result: json.RawMessage(`{}`)}) != nil {
-				return
-			}
-		}
 	}
 	s.apiCalls.Add(1)
 	if code := s.apiStatus.Load(); code != 200 {
@@ -120,8 +92,6 @@ func (s *selectionServer) serve(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		_, _ = w.Write([]byte(`[]`))
-	case strings.HasSuffix(r.URL.Path, "/signals"):
-		w.WriteHeader(204)
 	default:
 		_, _ = w.Write([]byte(`{}`))
 	}
@@ -138,7 +108,7 @@ func TestFastestServerGetsAllBusinessRequests(t *testing.T) {
 	fast := newSelectionServer(t, time.Millisecond)
 	broken := newSelectionServer(t, 0)
 	broken.healthStatus.Store(503)
-	c := NewClient(slow.server.URL)
+	c := testClient(slow.server.URL)
 	c.SetServers([]string{fast.server.URL, broken.server.URL})
 	changed, err := c.SelectFastest(context.Background())
 	if err != nil || !changed || c.BaseURL() != fast.server.URL {
@@ -160,7 +130,7 @@ func TestFastestServerGetsAllBusinessRequests(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if err := c.SendSignal(context.Background(), "bob", Signal{From: "alice", Type: "offer", Data: "SDP"}); err != nil {
+	if err := c.Heartbeat(context.Background(), "alice", 120); err != nil {
 		t.Fatal(err)
 	}
 	if slow.apiCalls.Load() != 0 || broken.apiCalls.Load() != 0 {
@@ -176,7 +146,7 @@ func TestFastestServerGetsAllBusinessRequests(t *testing.T) {
 func TestSelectionRetainsStableServerAndBypassesHysteresisOnFailure(t *testing.T) {
 	a := newSelectionServer(t, 20*time.Millisecond)
 	b := newSelectionServer(t, 25*time.Millisecond)
-	c := NewClient(a.server.URL)
+	c := testClient(a.server.URL)
 	c.SetServers([]string{b.server.URL})
 	if changed, err := c.SelectFastest(context.Background()); err != nil || changed {
 		t.Fatalf("initial %t %v", changed, err)
@@ -193,14 +163,14 @@ func TestSelectionRetainsStableServerAndBypassesHysteresisOnFailure(t *testing.T
 func TestAPIFailuresDoNotReplayAndTriggerFailover(t *testing.T) {
 	a := newSelectionServer(t, 0)
 	b := newSelectionServer(t, 5*time.Millisecond)
-	c := NewClient(a.server.URL)
+	c := testClient(a.server.URL)
 	c.SetServers([]string{b.server.URL})
 	if _, err := c.SelectFastest(context.Background()); err != nil {
 		t.Fatal(err)
 	}
 	a.apiStatus.Store(503)
 	for i := 0; i < 2; i++ {
-		if err := c.SendSignal(context.Background(), "bob", Signal{From: "alice", Type: "offer"}); err == nil {
+		if err := c.Heartbeat(context.Background(), "alice", 120); err == nil {
 			t.Fatal("missing API error")
 		}
 	}
@@ -214,24 +184,16 @@ func TestAPIFailuresDoNotReplayAndTriggerFailover(t *testing.T) {
 		t.Fatalf("healthy /health hid failed API: %t %v", changed, err)
 	}
 }
-func TestSwitchMovesRegistrationAndWebSocketTogether(t *testing.T) {
+func TestSwitchPreservesSignedRegistrations(t *testing.T) {
 	a := newSelectionServer(t, 30*time.Millisecond)
 	b := newSelectionServer(t, time.Millisecond)
-	c := NewClient(a.server.URL)
+	c := testClient(a.server.URL)
 	c.SetServers([]string{b.server.URL})
-	if err := c.Register(context.Background(), &RegisterRequest{ID: "alice", Login: "alice", SignatureKey: "key", TTLSeconds: 120}); err != nil {
+	if err := c.Register(context.Background(), &RegisterRequest{ID: "alice", Login: "alice", SignatureKey: "key", TTLSeconds: 120, RNSBinding: "proof", MuninnServers: []string{b.server.URL}}); err != nil {
 		t.Fatal(err)
 	}
 	fake := true
 	if err := c.Register(context.Background(), &RegisterRequest{ID: "group", Fake: &fake}); err != nil {
-		t.Fatal(err)
-	}
-	ws := NewSelectedWSClient(c, "alice")
-	t.Cleanup(ws.Close)
-	if err := ws.Connect(context.Background()); err != nil {
-		t.Fatal(err)
-	}
-	if err := ws.RelaySignal(context.Background(), "bob", "offer", "before"); err != nil {
 		t.Fatal(err)
 	}
 	if changed, err := c.SelectFastest(context.Background()); err != nil || !changed {
@@ -240,30 +202,18 @@ func TestSwitchMovesRegistrationAndWebSocketTogether(t *testing.T) {
 	if !a.has("alice") || !b.has("alice") || !b.has("group") || !a.has("group") {
 		t.Fatal("registration was not migrated correctly")
 	}
-	if ws.IsConnected() {
-		t.Fatal("old WebSocket remained connected")
-	}
-	if err := ws.Connect(context.Background()); err != nil {
-		t.Fatal(err)
-	}
-	if err := ws.RelaySignal(context.Background(), "bob", "offer", "after"); err != nil {
-		t.Fatal(err)
-	}
-	if a.wsSignals.Load() != 1 || b.wsSignals.Load() != 1 {
-		t.Fatal("WebSocket did not follow selected HTTP server")
-	}
 	b.mu.Lock()
-	hints := b.registrations["alice"].MuninnServers
-	b.mu.Unlock()
-	if len(hints) != 1 || hints[0] != a.server.URL {
-		t.Fatalf("old home was not advertised: %v", hints)
+	defer b.mu.Unlock()
+	migrated := b.registrations["alice"]
+	if migrated.RNSBinding != "proof" || len(migrated.MuninnServers) != 1 || migrated.MuninnServers[0] != b.server.URL {
+		t.Fatalf("changed signed registration: %+v", migrated)
 	}
 }
 func TestFailedRegistrationKeepsPreviousServer(t *testing.T) {
 	a := newSelectionServer(t, 25*time.Millisecond)
 	b := newSelectionServer(t, 0)
 	b.registrationStatus.Store(503)
-	c := NewClient(a.server.URL)
+	c := testClient(a.server.URL)
 	c.SetServers([]string{b.server.URL})
 	if err := c.Register(context.Background(), &RegisterRequest{ID: "alice"}); err != nil {
 		t.Fatal(err)
@@ -281,7 +231,7 @@ func TestSwitchWaitsForExistingResponse(t *testing.T) {
 	release := make(chan struct{})
 	a.holdList = release
 	a.listStarted = make(chan struct{})
-	c := NewClient(a.server.URL)
+	c := testClient(a.server.URL)
 	c.SetServers([]string{b.server.URL})
 	if err := c.Register(context.Background(), &RegisterRequest{ID: "alice"}); err != nil {
 		t.Fatal(err)
@@ -310,11 +260,11 @@ func TestSwitchWaitsForExistingResponse(t *testing.T) {
 }
 func TestRedirectCannotSendBusinessRequestToAlternative(t *testing.T) {
 	target := newSelectionServer(t, 0)
-	redirect := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	redirect := rnstest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		http.Redirect(w, r, target.server.URL+"/api/v1/peers", http.StatusTemporaryRedirect)
 	}))
 	defer redirect.Close()
-	if _, err := NewClient(redirect.URL).List(context.Background()); err == nil {
+	if _, err := testClient(redirect.URL).List(context.Background()); err == nil {
 		t.Fatal("redirect was silently followed")
 	}
 	if target.apiCalls.Load() != 0 {
@@ -323,7 +273,7 @@ func TestRedirectCannotSendBusinessRequestToAlternative(t *testing.T) {
 }
 func TestCancelledRequestDoesNotPenalizeServer(t *testing.T) {
 	server := newSelectionServer(t, 0)
-	c := NewClient(server.server.URL)
+	c := testClient(server.server.URL)
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 	_, _ = c.List(ctx)
@@ -338,7 +288,7 @@ func TestCancelledRequestDoesNotPenalizeServer(t *testing.T) {
 func TestDisconnectSelectionBypassesResidenceAndLatencyThresholds(t *testing.T) {
 	a := newSelectionServer(t, 30*time.Millisecond)
 	b := newSelectionServer(t, 35*time.Millisecond)
-	c := NewClient(b.server.URL)
+	c := testClient(b.server.URL)
 	c.SetServers([]string{a.server.URL})
 	c.lastSelection = time.Now()
 	c.lastSwitch = time.Now()
@@ -347,59 +297,21 @@ func TestDisconnectSelectionBypassesResidenceAndLatencyThresholds(t *testing.T) 
 	}
 }
 
-func TestWebSocketHandshakeFailureSurvivesSuccessfulHTTP(t *testing.T) {
-	a := newSelectionServer(t, time.Millisecond)
-	b := newSelectionServer(t, 30*time.Millisecond)
-	c := NewClient(a.server.URL)
-	c.SetServers([]string{b.server.URL})
-	ws := NewSelectedWSClient(c, "alice")
-	t.Cleanup(ws.Close)
-	// This server refuses unregistered WebSockets but serves health and HTTP.
-	if err := ws.Connect(context.Background()); err == nil {
-		t.Fatal("expected failed WebSocket handshake")
-	}
-	if _, err := c.List(context.Background()); err != nil {
-		t.Fatal(err)
-	}
-	if changed, err := c.SelectAfterDisconnect(context.Background()); err != nil || !changed || c.BaseURL() != b.server.URL {
-		t.Fatalf("healthy HTTP hid failed WebSocket: %t %v", changed, err)
-	}
-}
-
-func TestSuccessfulWebSocketReconnectClearsHandshakeFailure(t *testing.T) {
-	a := newSelectionServer(t, time.Millisecond)
-	b := newSelectionServer(t, 30*time.Millisecond)
-	c := NewClient(a.server.URL)
-	c.SetServers([]string{b.server.URL})
-	ws := NewSelectedWSClient(c, "alice")
-	t.Cleanup(ws.Close)
-	if err := ws.Connect(context.Background()); err == nil {
-		t.Fatal("expected failed WebSocket handshake")
-	}
-	if err := c.Register(context.Background(), &RegisterRequest{ID: "alice"}); err != nil {
-		t.Fatal(err)
-	}
-	if err := ws.Connect(context.Background()); err != nil {
-		t.Fatal(err)
-	}
-	if changed, err := c.SelectFastest(context.Background()); err != nil || changed {
-		t.Fatalf("successful reconnect left server excluded: %t %v", changed, err)
-	}
-}
-
 func TestNormalizeConfiguredServers(t *testing.T) {
-	servers, err := NormalizeServers([]string{" https://MUNINN.example.:443/ ", "https://muninn.example", "http://[::1]:8080/"})
-	if err != nil || len(servers) != 2 || servers[0] != "https://muninn.example" || servers[1] != "http://[::1]:8080" {
-		t.Fatalf("normalized list: %v, %v", servers, err)
+	const first = "rns://0123456789abcdef0123456789abcdef"
+	const second = "rns://11111111111111111111111111111111"
+	servers, err := NormalizeServers([]string{" rns://0123456789ABCDEF0123456789ABCDEF ", first, second})
+	if err != nil || len(servers) != 2 || servers[0] != first || servers[1] != second {
+		t.Fatalf("normalized %v %v", servers, err)
 	}
-	for _, address := range []string{"", "host:8080", "ftp://host", "http://host/path", "http://@host", "http://host?", "http://host#", "http://host:0", "http://host:65536"} {
+	for _, address := range []string{"", "rns://bad", first + "/", "https://host", "http://host", "host:8080", "ftp://host", "http://host/path", "http://@host", "http://host?", "http://host#", "http://host:0", "http://host:65536"} {
 		if _, err := NormalizeServers([]string{address}); err == nil {
 			t.Errorf("accepted invalid origin %q", address)
 		}
 	}
 	addresses := make([]string, maxServers+1)
 	for i := range addresses {
-		addresses[i] = fmt.Sprintf("https://server%d.example", i)
+		addresses[i] = fmt.Sprintf("rns://%032x", i)
 	}
 	if _, err := NormalizeServers(addresses); err == nil {
 		t.Fatal("silently accepted too many candidates")

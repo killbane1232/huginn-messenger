@@ -11,25 +11,42 @@ import (
 )
 
 type Config struct {
-	Stdio         bool                 `json:"-"`
-	RNSConfig     string               `json:"rns_config,omitempty"`
-	MuninnICE     map[string]ICEConfig `json:"muninn_ice,omitempty"`
-	MuninnServers []string             `json:"muninn_servers,omitempty"`
-	MuninnAddr    string               `json:"muninn"`
-	Username      string               `json:"username"`
-	PeerID        string               `json:"peer_id,omitempty"`
-	DBPath        string               `json:"-"`
-	ChunkTTL      string               `json:"chunk_ttl"`
-	PeerFlag      string               `json:"peer_flag"`
+	Stdio         bool     `json:"-"`
+	RNSConfig     string   `json:"rns_config,omitempty"`
+	MuninnServers []string `json:"muninn_servers,omitempty"`
+	MuninnAddr    string   `json:"muninn"`
+	Username      string   `json:"username"`
+	PeerID        string   `json:"peer_id,omitempty"`
+	DBPath        string   `json:"-"`
+	ChunkTTL      string   `json:"chunk_ttl"`
+	PeerFlag      string   `json:"peer_flag"`
 }
 
 const configPath = "config.conf"
+
+// File settings can predate the change of transport. Never pass an old
+// HTTP endpoint to the core as an explicit override of saved RNS settings.
+func (c *Config) discardLegacyAddresses() {
+	legacy := func(raw string) bool {
+		s := strings.ToLower(strings.TrimSpace(raw))
+		return strings.HasPrefix(s, "http://") || strings.HasPrefix(s, "https://")
+	}
+	if legacy(c.MuninnAddr) {
+		c.MuninnAddr = ""
+	}
+	var servers []string
+	for _, s := range c.MuninnServers {
+		if !legacy(s) {
+			servers = append(servers, s)
+		}
+	}
+	c.MuninnServers = servers
+}
 
 func Parse() *Config {
 	c := &Config{
 		DBPath:   "huginn.db",
 		ChunkTTL: "1w",
-		PeerFlag: "thin",
 	}
 
 	if data, err := os.ReadFile(configPath); err == nil {
@@ -37,20 +54,21 @@ func Parse() *Config {
 			fmt.Fprintf(os.Stderr, "warning: failed to parse %s: %v\n", configPath, err)
 		}
 	}
+	c.discardLegacyAddresses()
 	if addr := strings.TrimSpace(os.Getenv("MUNINN_ADDR")); addr != "" {
 		c.MuninnAddr = addr
 	}
 
-	flag.StringVar(&c.MuninnAddr, "muninn", c.MuninnAddr, "muninn server address")
+	flag.StringVar(&c.MuninnAddr, "muninn", c.MuninnAddr, "Muninn RNS destination (rns://<32 hex digits>)")
 	flag.StringVar(&c.Username, "username", c.Username, "your username (required)")
 	flag.StringVar(&c.DBPath, "db", c.DBPath, "path to SQLite database")
 	flag.StringVar(&c.ChunkTTL, "chunk-ttl", c.ChunkTTL, "chunk TTL (1d, 1w, 1m)")
-	flag.StringVar(&c.PeerFlag, "peer-flag", c.PeerFlag, "peer flag: thin, thick, very_thick")
+	flag.StringVar(&c.PeerFlag, "peer-flag", c.PeerFlag, "peer flag: thin (default), thick, very_thick")
 	known := strings.Join(c.MuninnServers, ",")
 	if v, ok := os.LookupEnv("MUNINN_SERVERS"); ok {
 		known = v
 	}
-	flag.StringVar(&known, "muninn-servers", known, "comma-separated Muninn mesh discovery hints")
+	flag.StringVar(&known, "muninn-servers", known, "comma-separated additional rns:// Muninn destinations")
 	flag.StringVar(&c.RNSConfig, "rns-config", c.RNSConfig, "path to native RNS config file")
 	flag.BoolVar(&c.Stdio, "stdio", false, "serve local JSON commands on stdin/stdout")
 	flag.Parse()

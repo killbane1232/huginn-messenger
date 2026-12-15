@@ -15,6 +15,12 @@ jobs:
         with:
           go-version-file: go.mod
       - run: go test ./...
+      - name: Check RNS-only runtime dependencies
+        run: |
+          go list -deps . > "$RUNNER_TEMP/core-deps"
+          if grep -E '^github.com/(pion/|gorilla/websocket$)' "$RUNNER_TEMP/core-deps"; then
+            exit 1
+          fi
       - run: go -C third_party/reticulum-go test -race ./pkg/backbone
       - run: go -C third_party/reticulum-go test -race ./pkg/interfaces -run TestHuginn
       - run: RNS_INTEGRATION=1 go test -race -timeout 3m ./internal/rnsnet

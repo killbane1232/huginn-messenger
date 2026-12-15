@@ -7,14 +7,14 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"net/http"
-	"net/http/httptest"
 	"testing"
 
 	"github.com/killbane1232/huginn-messenger/internal/chunk"
 	"github.com/killbane1232/huginn-messenger/internal/crypto"
 	"github.com/killbane1232/huginn-messenger/internal/muninn"
+	"github.com/killbane1232/huginn-messenger/internal/protocol"
+	"github.com/killbane1232/huginn-messenger/internal/rnstest"
 	"github.com/killbane1232/huginn-messenger/internal/store"
-	"github.com/killbane1232/huginn-messenger/internal/webrtc"
 )
 
 func TestHandleChunkStoreReportsActualSourcePeer(t *testing.T) {
@@ -49,7 +49,7 @@ func TestHandleChunkStoreReportsActualSourcePeer(t *testing.T) {
 		}
 		w.WriteHeader(http.StatusOK)
 	})
-	srv := httptest.NewServer(mux)
+	srv := rnstest.NewServer(mux)
 	defer srv.Close()
 
 	chunkStore, err := store.New(t.TempDir() + "/chunks.db")
@@ -62,11 +62,11 @@ func TestHandleChunkStoreReportsActualSourcePeer(t *testing.T) {
 		ID:           "storage-peer-id",
 		Key:          "storage:key",
 		signPrivate:  privateKey,
-		muninnClient: muninn.NewClient(srv.URL),
+		muninnClient: testClient(srv.URL),
 		store:        chunkStore,
 		ctx:          context.Background(),
 	}
-	m.handleChunkStore(sourcePeerID, webrtc.ChunkStoreRequest{
+	m.handleChunkStore(sourcePeerID, protocol.ChunkStoreRequest{
 		FileID:      fileID,
 		ChunkIndex:  0,
 		Data:        []byte("encrypted chunk"),

@@ -25,23 +25,17 @@ func main() {
 	if cfg.MuninnServers != nil {
 		opts = append(opts, messenger.WithMuninnServers(cfg.MuninnServers))
 	}
-	if cfg.MuninnICE != nil {
-		opts = append(opts, messenger.WithMuninnICE(cfg.MuninnICE))
-	}
-	if cfg.PeerID != "" {
-		opts = append(opts, messenger.WithPeerID(cfg.PeerID))
-	}
 	opts = append(opts, messenger.WithRNSConfig(cfg.RNSConfig))
 	m, err := messenger.New(cfg.Username, mc, cfg.DBPath, opts...)
 	if err != nil {
 		log.Fatalf("failed to create messenger: %v", err)
 	}
 
-	if err := m.Register(); err != nil {
+	if err := m.EnsureRegistered(); err != nil {
 		log.Printf("warning: register failed: %v", err)
 	}
 
-	log.Printf("started: username=%s muninn=%s db=%s", cfg.Username, m.Config().MuninnAddr, cfg.DBPath)
+	log.Printf("started: username=%s muninn=%s db=%s", m.Username, m.Config().MuninnAddr, cfg.DBPath)
 
 	if cfg.Stdio {
 		defer m.Shutdown()

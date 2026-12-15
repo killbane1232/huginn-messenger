@@ -9,12 +9,12 @@ import (
 	"github.com/killbane1232/huginn-messenger/internal/chunk"
 	"github.com/killbane1232/huginn-messenger/internal/crypto"
 	"github.com/killbane1232/huginn-messenger/internal/muninn"
+	"github.com/killbane1232/huginn-messenger/internal/protocol"
 	"github.com/killbane1232/huginn-messenger/internal/store"
-	"github.com/killbane1232/huginn-messenger/internal/webrtc"
-	//"runtime/debug"
 )
 
-func (m *Messenger) handleChunkStore(peerID string, req webrtc.ChunkStoreRequest) error {
+func (m *Messenger) handleChunkStore(peerID string, req protocol.ChunkStoreRequest) error {
+	account := m.account()
 	saved, err := m.store.IsSavedFile(req.FileID)
 	if err != nil {
 		return err
@@ -34,10 +34,10 @@ func (m *Messenger) handleChunkStore(peerID string, req webrtc.ChunkStoreRequest
 	}
 	// A quality-report outage must neither discard data nor prevent the ACK
 	// for data that is already safely stored.
-	if !saved && req.RecipientID != "" && req.RecipientID != m.Key && req.Hash != "" && req.SenderID != "" {
+	if !saved && req.RecipientID != "" && req.RecipientID != account.Key && req.Hash != "" && req.SenderID != "" {
 		report := func() {
 			payload := fmt.Sprintf("muninn/reported/v1\n%s\n%d\n%s\n%s", req.FileID, req.ChunkIndex, req.Hash, peerID)
-			request := muninn.ChunkReportRequest{ReporterID: m.ID, FileID: req.FileID, ChunkIndex: req.ChunkIndex, Hash: req.Hash, Signature: crypto.EncodeKey(crypto.Sign(m.signPrivate, []byte(payload)))}
+			request := muninn.ChunkReportRequest{ReporterID: m.ID, FileID: req.FileID, ChunkIndex: req.ChunkIndex, Hash: req.Hash, Signature: crypto.EncodeKey(crypto.Sign(account.signPrivate, []byte(payload)))}
 			if err := m.muninnClient.ReportChunk(m.ctx, peerID, request); err != nil {
 				log.Printf("chunk %s/%d retained despite report failure", req.FileID, req.ChunkIndex)
 			}
@@ -57,7 +57,7 @@ func (m *Messenger) handleChunkStore(peerID string, req webrtc.ChunkStoreRequest
 	return nil
 }
 
-func (m *Messenger) handleChunkGet(peerID string, req webrtc.ChunkGetRequest) ([]byte, bool) {
+func (m *Messenger) handleChunkGet(peerID string, req protocol.ChunkGetRequest) ([]byte, bool) {
 	saved, err := m.store.IsSavedFile(req.FileID)
 	if err != nil || (saved && !m.isAuthorizedReplicaPeer(peerID)) {
 		return nil, false
@@ -167,7 +167,7 @@ func (m *Messenger) requestMissingChunkWithContext(ctx context.Context, fileID s
 			return
 		}
 		if m.IsPeerConnected(pid) {
-			m.rtcManager.SendChunkGet(pid, webrtc.ChunkGetRequest{
+			m.transport.SendChunkGet(pid, protocol.ChunkGetRequest{
 				FileID: fileID, ChunkIndex: chunkIndex,
 			})
 		} else if pid == senderID {
@@ -183,20 +183,44 @@ func (m *Messenger) requestMissingChunkWithContext(ctx context.Context, fileID s
 	}
 }
 
-func (m *Messenger) requestMissingChunkFromPeer(ctx context.Context, fileID string, chunkIndex int, senderID, preferredPeerID string) {
-	if ctx.Err() != nil {
-		return
-	}
-	saved, err := m.store.IsSavedFile(fileID)
+// Fetch the directory manifest once per download pass. A retry refreshes
+// the holder list. Private attachments never query the directory.
+func (m *Messenger) requestMissingFileChunks(ctx context.Context, f FileMeta, local map[int][]byte, senderID, preferredPeerID string) {
+	saved, err := m.store.IsSavedFile(f.FileID)
 	if err != nil {
 		return
 	}
-	if saved {
-		m.requestSavedFileChunk(ctx, fileID, chunkIndex, preferredPeerID)
+	var holders map[int][]muninn.ChunkRecord
+	for i := 0; i < f.TotalChunks; i++ {
+		if ctx.Err() != nil {
+			return
+		}
+		if _, ok := local[i]; ok {
+			continue
+		}
+		if saved {
+			m.requestSavedFileChunk(ctx, f.FileID, i, preferredPeerID)
+			continue
+		}
+		if holders == nil {
+			holders = make(map[int][]muninn.ChunkRecord)
+			records, err := m.muninnClient.GetChunksByFileID(ctx, f.FileID)
+			if err == nil {
+				for _, rec := range records {
+					holders[rec.ChunkIndex] = append(holders[rec.ChunkIndex], rec)
+				}
+			}
+		}
+		m.requestMissingChunkFromPeer(ctx, f.FileID, i, senderID, preferredPeerID, holders[i])
+	}
+}
+
+func (m *Messenger) requestMissingChunkFromPeer(ctx context.Context, fileID string, chunkIndex int, senderID, preferredPeerID string, records []muninn.ChunkRecord) {
+	if ctx.Err() != nil {
 		return
 	}
 	if preferredPeerID != "" && m.IsPeerConnected(preferredPeerID) {
-		_ = m.rtcManager.SendChunkGet(preferredPeerID, webrtc.ChunkGetRequest{
+		_ = m.transport.SendChunkGet(preferredPeerID, protocol.ChunkGetRequest{
 			FileID: fileID, ChunkIndex: chunkIndex,
 		})
 	} else if preferredPeerID != "" && chunkIndex == 0 {
@@ -215,7 +239,7 @@ func (m *Messenger) requestMissingChunkFromPeer(ctx context.Context, fileID stri
 				case <-time.After(100 * time.Millisecond):
 				}
 				if m.IsPeerConnected(preferredPeerID) {
-					_ = m.rtcManager.SendChunkGet(preferredPeerID, webrtc.ChunkGetRequest{
+					_ = m.transport.SendChunkGet(preferredPeerID, protocol.ChunkGetRequest{
 						FileID: fileID, ChunkIndex: chunkIndex,
 					})
 					return
@@ -225,14 +249,7 @@ func (m *Messenger) requestMissingChunkFromPeer(ctx context.Context, fileID stri
 	}
 
 	m.requestMissingChunkWithContext(ctx, fileID, chunkIndex, senderID)
-	records, err := m.muninnClient.GetChunksByFileID(ctx, fileID)
-	if err != nil {
-		return
-	}
 	for _, record := range records {
-		if record.ChunkIndex != chunkIndex {
-			continue
-		}
 		if _, ok := m.getChunkDataWithContext(ctx, record); ok {
 			return
 		}
@@ -258,7 +275,7 @@ func (m *Messenger) getChunkDataWithContext(ctx context.Context, rec muninn.Chun
 
 	log.Printf("send chunk get to %s", rec.PeerID)
 	if m.IsPeerConnected(rec.PeerID) {
-		m.rtcManager.SendChunkGet(rec.PeerID, webrtc.ChunkGetRequest{
+		m.transport.SendChunkGet(rec.PeerID, protocol.ChunkGetRequest{
 			FileID:     rec.FileID,
 			ChunkIndex: rec.ChunkIndex,
 		})
@@ -272,7 +289,7 @@ func (m *Messenger) getChunkDataWithContext(ctx context.Context, rec muninn.Chun
 				case <-time.After(100 * time.Millisecond):
 				}
 				if m.IsPeerConnected(rec.PeerID) {
-					m.rtcManager.SendChunkGet(rec.PeerID, webrtc.ChunkGetRequest{
+					m.transport.SendChunkGet(rec.PeerID, protocol.ChunkGetRequest{
 						FileID:     rec.FileID,
 						ChunkIndex: rec.ChunkIndex,
 					})
@@ -305,7 +322,8 @@ func (m *Messenger) InjectChunk(fileID string, chunkIndex int, data []byte) {
 }
 
 func (m *Messenger) ListFailedChunks() ([]store.FailedChunk, error) {
-	return m.store.ListFailedChunks(m.Key)
+	account := m.account()
+	return m.store.ListFailedChunks(account.Key)
 }
 
 func (m *Messenger) IsChunkFailed(fileID string, chunkIndex int) bool {
