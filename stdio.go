@@ -3,10 +3,13 @@ package main
 import (
 	"bufio"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"time"
 
 	"github.com/killbane1232/huginn-messenger/internal/messenger"
+	"github.com/killbane1232/huginn-messenger/internal/store"
 )
 
 // Local JSON-lines control for headless use and integration tests. It does not
@@ -25,7 +28,9 @@ func serveStdio(m *messenger.Messenger, input io.Reader, output io.Writer) error
 			TTL   int                          `json:"ttl"`
 			Edit  messenger.EditMessageRequest `json:"edit"`
 			messenger.MessageOptions
-			Group string `json:"group"`
+			Group     string `json:"group"`
+			MessageID string `json:"message_id"`
+			Accept    *bool  `json:"accept"`
 		}
 		err := json.Unmarshal(scanner.Bytes(), &req)
 		var result any
@@ -53,11 +58,25 @@ func serveStdio(m *messenger.Messenger, input io.Reader, output io.Writer) error
 			case "history":
 				result, err = m.ReadMessages(req.To)
 			case "groups":
-				result, err = m.GetGroupChats()
+				var groups []store.GroupChat
+				groups, err = m.GetGroupChats()
+				result = groupSummaries(groups)
+			case "group-invitations":
+				result, err = m.GetGroupInvitations()
+			case "group-respond":
+				if req.Accept == nil || req.MessageID == "" {
+					err = errors.New("invalid_request")
+					break
+				}
+				result, err = m.RespondGroupInvitation(req.MessageID, *req.Accept)
 			case "chunk-count":
 				result, err = m.StoredChunkCount(req.Group)
 			case "group-create":
-				result, err = m.CreateGroupChat(req.Text)
+				var group *store.GroupChat
+				group, err = m.CreateGroupChat(req.Text)
+				if err == nil {
+					result = groupSummary(*group)
+				}
 			case "group-invite":
 				var id string
 				id, err = m.InviteToGroupChatResult(req.Group, req.To)
@@ -84,6 +103,26 @@ func inviteReply(id string, err error) map[string]string {
 	if err != nil {
 		result["error"] = err.Error()
 		result["status"] = "failed"
+	}
+	return result
+}
+
+// GroupChat also contains the private credentials used by encrypted profile
+// replication. Local control APIs must only serialize these public fields.
+type groupInfo struct {
+	UID       string    `json:"uid"`
+	Name      string    `json:"name"`
+	CreatedAt time.Time `json:"created_at"`
+}
+
+func groupSummary(g store.GroupChat) groupInfo {
+	return groupInfo{UID: g.UID, Name: g.Name, CreatedAt: g.CreatedAt}
+}
+
+func groupSummaries(groups []store.GroupChat) []groupInfo {
+	result := make([]groupInfo, len(groups))
+	for i, g := range groups {
+		result[i] = groupSummary(g)
 	}
 	return result
 }

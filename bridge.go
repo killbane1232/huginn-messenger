@@ -94,7 +94,12 @@ func messenger_create_with_config(jsonConfig, dbPath *C.char) C.long {
 	if err := json.Unmarshal([]byte(C.GoString(jsonConfig)), &cfg); err != nil {
 		return -3
 	}
-	return createMessengerConfigured(cfg.ReplaceExisting, cfg.BotUpdates, cfg.Username, cfg.MuninnAddr, C.GoString(dbPath), cfg.ChunkTTL, cfg.PeerFlag, cfg.MuninnServers, cfg.RNSConfig)
+	// Bot API clients already opt in to an unattended session via bot_updates.
+	auto := cfg.BotUpdates
+	if cfg.AutoAcceptGroupInvites != nil {
+		auto = *cfg.AutoAcceptGroupInvites
+	}
+	return createMessengerConfigured(cfg.ReplaceExisting, cfg.BotUpdates, auto, cfg.Username, cfg.MuninnAddr, C.GoString(dbPath), cfg.ChunkTTL, cfg.PeerFlag, cfg.MuninnServers, cfg.RNSConfig)
 }
 
 func createMessenger(goUser, goMuninn, goDB, goTTL, requestedPeerFlag string, servers []string, rnsConfig string) C.long {
@@ -102,10 +107,10 @@ func createMessenger(goUser, goMuninn, goDB, goTTL, requestedPeerFlag string, se
 }
 
 func createMessengerOwned(replaceExisting bool, goUser, goMuninn, goDB, goTTL, requestedPeerFlag string, servers []string, rnsConfig string) C.long {
-	return createMessengerConfigured(replaceExisting, false, goUser, goMuninn, goDB, goTTL, requestedPeerFlag, servers, rnsConfig)
+	return createMessengerConfigured(replaceExisting, false, false, goUser, goMuninn, goDB, goTTL, requestedPeerFlag, servers, rnsConfig)
 }
 
-func createMessengerConfigured(replaceExisting, botUpdates bool, goUser, goMuninn, goDB, goTTL, requestedPeerFlag string, servers []string, rnsConfig string) C.long {
+func createMessengerConfigured(replaceExisting, botUpdates, autoAccept bool, goUser, goMuninn, goDB, goTTL, requestedPeerFlag string, servers []string, rnsConfig string) C.long {
 	instanceLifecycleMu.Lock()
 	defer instanceLifecycleMu.Unlock()
 	if goUser == "" {
@@ -176,7 +181,7 @@ func createMessengerConfigured(replaceExisting, botUpdates bool, goUser, goMunin
 	if servers != nil {
 		mOpts = append(mOpts, messenger.WithMuninnServers(servers))
 	}
-	mOpts = append(mOpts, messenger.WithRNSConfig(rnsConfig))
+	mOpts = append(mOpts, messenger.WithRNSConfig(rnsConfig), messenger.WithAutoAcceptGroupInvites(autoAccept))
 	m, err := messenger.New(cfg.Username, mc, cfg.DBPath, mOpts...)
 	if err != nil {
 		if errors.Is(err, messenger.ErrMuninnAddressRequired) {
@@ -776,7 +781,7 @@ func messenger_create_group(handle C.long, name *C.char) *C.char {
 	if err != nil {
 		return errorJSON(err.Error())
 	}
-	data, _ := json.Marshal(gc)
+	data, _ := json.Marshal(groupSummary(*gc))
 	return C.CString(string(data))
 }
 
@@ -793,8 +798,30 @@ func messenger_get_groups(handle C.long) *C.char {
 	if groups == nil {
 		return C.CString("[]")
 	}
-	data, _ := json.Marshal(groups)
+	data, _ := json.Marshal(groupSummaries(groups))
 	return C.CString(string(data))
+}
+
+//export messenger_get_group_invitations
+func messenger_get_group_invitations(handle C.long) *C.char {
+	instanceLifecycleMu.RLock()
+	defer instanceLifecycleMu.RUnlock()
+	inst := getInstance(int64(handle))
+	if inst == nil {
+		return errorJSON("invalid_request")
+	}
+	return historyJSON(inst.m.GetGroupInvitations())
+}
+
+//export messenger_respond_group_invitation
+func messenger_respond_group_invitation(handle C.long, messageID *C.char, accept C.int) *C.char {
+	instanceLifecycleMu.RLock()
+	defer instanceLifecycleMu.RUnlock()
+	inst := getInstance(int64(handle))
+	if inst == nil || messageID == nil || (accept != 0 && accept != 1) {
+		return errorJSON("invalid_request")
+	}
+	return historyJSON(inst.m.RespondGroupInvitation(C.GoString(messageID), accept == 1))
 }
 
 //export messenger_invite_to_group

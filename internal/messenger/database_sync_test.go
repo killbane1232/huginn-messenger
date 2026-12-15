@@ -28,12 +28,15 @@ func TestStateSyncAddsCreatedAndInvitedGroups(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	source.checkInviteText(invitePrefix + string(raw))
+	saveTestInvite(t, source, other.Key, "invite", string(raw))
+	if _, err := source.RespondGroupInvitation("invite", true); err != nil {
+		t.Fatal(err)
+	}
 	if _, err = source.prepareOutgoing(gc.UID, "hello", nil, 60); err != nil {
 		t.Fatal(err)
 	}
 	delta, err := source.store.ExportMessagesForStateSync(since, time.Now())
-	if err != nil || len(delta.Groups) != 2 || len(delta.Messages) != 1 {
+	if err != nil || len(delta.Groups) != 2 || len(delta.Messages) != 2 {
 		t.Fatal("incomplete delta", len(delta.Groups), len(delta.Messages), err)
 	}
 	broken := delta
@@ -69,7 +72,10 @@ func TestStateSyncAddsCreatedAndInvitedGroups(t *testing.T) {
 
 func TestDamagedGroupDoesNotBlockInboxAndFreshInviteRepairsIt(t *testing.T) {
 	m := newDeliveryTestMessenger(t, "")
-	m.checkInviteText(invitePrefix + `{"name":"incomplete"}`)
+	saveTestInvite(t, m, "sender:signature", "malformed", `{"name":"incomplete"}`)
+	if err := m.store.AckNotification("malformed"); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := m.store.GetGroupChat(""); err == nil {
 		t.Fatal("malformed group stored")
 	}
@@ -95,7 +101,10 @@ func TestDamagedGroupDoesNotBlockInboxAndFreshInviteRepairsIt(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	m.checkInviteText(invitePrefix + string(invite))
+	saveTestInvite(t, m, "sender:signature", "invite", string(invite))
+	if _, err := m.RespondGroupInvitation("invite", true); err != nil {
+		t.Fatal(err)
+	}
 	if recipients, err := m.inboxRecipients(); err != nil || len(recipients) != 3 {
 		t.Fatal("failed to restore group", err)
 	}

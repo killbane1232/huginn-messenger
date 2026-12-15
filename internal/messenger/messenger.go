@@ -24,6 +24,8 @@ import (
 )
 
 type ChatMessage struct {
+	GroupInvitation *store.GroupInvitation `json:"group_invitation,omitempty"`
+
 	DeliveryStatus    string     `json:"delivery_status,omitempty"`
 	DeliveryUpdatedAt int64      `json:"delivery_updated_at,omitempty"`
 	AuthorKey         string     `json:"author_key,omitempty"`
@@ -95,6 +97,8 @@ const (
 )
 
 type messengerOpts struct {
+	autoAcceptGroupInvites bool
+
 	network          transport.Network
 	rnsConfig        string
 	muninnServers    []string
@@ -148,6 +152,8 @@ func (m *Messenger) account() accountSnapshot {
 }
 
 type Messenger struct {
+	autoAcceptGroupInvites bool
+
 	profileMu         sync.RWMutex
 	identityMu        sync.RWMutex
 	legacy            legacyDevice
@@ -416,6 +422,8 @@ func New(username string, muninnClient *muninn.Client, dbPath string, opts ...Me
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	m := &Messenger{
+		autoAcceptGroupInvites: o.autoAcceptGroupInvites,
+
 		legacy:            legacy,
 		ID:                peerID,
 		rnsWake:           make(chan struct{}, 1),

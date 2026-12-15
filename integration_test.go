@@ -1005,6 +1005,29 @@ func TestGroupChatFlow(t *testing.T) {
 	}
 	t.Logf("bob received invite: %s", inviteMsg.Text)
 
+	if pending, err := bob.GetGroupInvitations(); err != nil || len(pending) != 1 || pending[0].MsgID != inviteMsg.MsgID {
+		t.Fatal("expected a pending invitation", err)
+	}
+	if groups, err := bob.GetGroupChats(); err != nil || len(groups) != 0 {
+		t.Fatal("joined without approval", err)
+	}
+	// Exercise the same explicit decision and key-free replies used by CLI consumers.
+	var output strings.Builder
+	requests := strings.Join([]string{
+		`{"op":"group-invitations"}`,
+		`{"op":"group-respond","message_id":"` + inviteMsg.MsgID + `"}`,
+		`{"op":"group-respond","message_id":"` + inviteMsg.MsgID + `","accept":true}`,
+		`{"op":"groups"}`,
+	}, "\n")
+	if err := serveStdio(bob, strings.NewReader(requests), &output); err != nil {
+		t.Fatal(err)
+	}
+	lines := strings.Split(strings.TrimSpace(output.String()), "\n")
+	if len(lines) != 4 || !strings.Contains(lines[0], `"status":"pending"`) || !strings.Contains(lines[1], "invalid_request") ||
+		!strings.Contains(lines[2], `"status":"accepted"`) || !strings.Contains(lines[3], gc.UID) ||
+		strings.Contains(output.String(), gc.EncPrivate) || strings.Contains(output.String(), gc.SignPrivate) {
+		t.Fatal("invalid stdio invitation reply")
+	}
 	bobGroups, err := bob.GetGroupChats()
 	if err != nil {
 		t.Fatalf("bob get groups: %v", err)
@@ -1094,7 +1117,8 @@ func TestGroupFileSendAndReceive(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer alice.Shutdown()
-	bob, err := newPeer("bob", mc, t.TempDir()+"/bob.db")
+	db := t.TempDir() + "/bob.db"
+	bob, err := messenger.New("bob", muninn.NewClient(mc.BaseURL()), db, messenger.WithRNSNetwork(rnstest.NewEndpoint(db)), messenger.WithAutoAcceptGroupInvites(true))
 	if err != nil {
 		t.Fatal(err)
 	}

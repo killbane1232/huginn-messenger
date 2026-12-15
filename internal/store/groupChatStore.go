@@ -64,12 +64,12 @@ func mergeGroup(tx *sql.Tx, g GroupChat, updated int64) error {
 	if err == nil {
 		if old.Validate() == nil {
 			if old.EncPublic != g.EncPublic || old.SignPublic != g.SignPublic {
-				return fmt.Errorf("group key conflict")
+				return ErrInvitationConflict
 			}
 			return nil
 		}
 		if old.SignPublic != "" && old.SignPublic != g.SignPublic {
-			return fmt.Errorf("group signing identity changed")
+			return ErrInvitationConflict
 		}
 	}
 	_, err = tx.Exec(`INSERT INTO group_chats(uid,name,enc_private,enc_public,sign_private,sign_public,created_at,state_updated_at)

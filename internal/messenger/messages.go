@@ -57,7 +57,6 @@ func (m *Messenger) processDirect(msg protocol.ChatMessage) {
 		return
 	}
 	fromKey, fromLogin := sender.Key(), sender.Login
-	displayText := m.checkInviteText(msg.Text)
 	receivedAt := msg.Timestamp.UTC()
 	if msg.Timestamp.IsZero() {
 		receivedAt = time.Now().UTC()
@@ -67,12 +66,11 @@ func (m *Messenger) processDirect(msg protocol.ChatMessage) {
 		AuthorKey: fromKey,
 		From:      fromLogin,
 		ChatID:    fromKey,
-		Text:      displayText,
+		Text:      msg.Text,
 		Timestamp: receivedAt,
 		MsgID:     msg.MsgID,
 	}
-	jsonData, _ := json.Marshal(cm)
-	if err := m.store.SaveMessage(msg.MsgID, fromKey, fromLogin, cm.ChatID, jsonData, cm.Timestamp); err != nil {
+	if _, err := m.saveIncomingMessage(&cm); err != nil {
 		log.Printf("save message: %v", err)
 		return
 	}
@@ -442,13 +440,12 @@ func (m *Messenger) collectAndProcessMessage(msgID string, records []muninn.Chun
 		_ = m.store.DeleteFailedMessage(msgID)
 		return true
 	}
-	displayText := m.checkInviteText(payload.Text)
 
 	decryptedMsg := ChatMessage{
 		AuthorKey: senderPeer.Key(), Revision: payload.Revision, RevisionID: payload.RevisionID, EditedAt: payload.EditedAt,
 		From:            senderPeer.Login,
 		ChatID:          chatID,
-		Text:            displayText,
+		Text:            payload.Text,
 		Timestamp:       payload.Timestamp,
 		MsgID:           msgID,
 		Files:           payload.Files,
@@ -457,8 +454,8 @@ func (m *Messenger) collectAndProcessMessage(msgID string, records []muninn.Chun
 		CallbackQuery:   payload.CallbackQuery,
 	}
 
-	jsonData, _ := json.Marshal(decryptedMsg)
-	if err := m.store.SaveMessage(msgID, senderPeer.Key(), senderPeer.Login, chatID, jsonData, decryptedMsg.Timestamp); err != nil {
+	jsonData, err := m.saveIncomingMessage(&decryptedMsg)
+	if err != nil {
 		log.Printf("save message: %v", err)
 		return
 	}

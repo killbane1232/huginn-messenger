@@ -12,7 +12,8 @@ import (
 )
 
 func cliOptions(cfg *config.Config) []messenger.MessengerOption {
-	opts := []messenger.MessengerOption{messenger.WithPeerFlag(muninn.PeerFlag(cfg.PeerFlag))}
+	auto := cfg.AutoAcceptGroupInvites == nil || *cfg.AutoAcceptGroupInvites
+	opts := []messenger.MessengerOption{messenger.WithPeerFlag(muninn.PeerFlag(cfg.PeerFlag)), messenger.WithAutoAcceptGroupInvites(auto)}
 	if cfg.ChunkTTLSet {
 		opts = append(opts, messenger.WithChunkTTL(cfg.ChunkTTL))
 	} else {

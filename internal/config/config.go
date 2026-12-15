@@ -11,6 +11,8 @@ import (
 )
 
 type Config struct {
+	AutoAcceptGroupInvites *bool `json:"auto_accept_group_invites,omitempty"`
+
 	Stdio         bool     `json:"-"`
 	RNSConfig     string   `json:"rns_config,omitempty"`
 	MuninnServers []string `json:"muninn_servers,omitempty"`
@@ -86,6 +88,12 @@ func Parse() *Config {
 		c.RNSConfig = value
 		return nil
 	})
+	// The CLI historically runs headless, including the RNS laboratory.
+	if c.AutoAcceptGroupInvites == nil {
+		c.AutoAcceptGroupInvites = new(bool)
+		*c.AutoAcceptGroupInvites = true
+	}
+	flag.BoolVar(c.AutoAcceptGroupInvites, "auto-accept-group-invites", *c.AutoAcceptGroupInvites, "join incoming groups automatically")
 	flag.BoolVar(&c.Stdio, "stdio", false, "serve local JSON commands on stdin/stdout")
 	flag.Parse()
 	c.MuninnServers = nil

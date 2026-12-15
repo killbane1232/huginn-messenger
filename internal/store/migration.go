@@ -135,6 +135,11 @@ func applyMigration(db *sql.DB, m Migration) error {
 	if _, err := tx.Exec(script); err != nil {
 		return err
 	}
+	if m.ID == "028" {
+		if err := redactLegacyInvitations(tx); err != nil {
+			return err
+		}
+	}
 	if !applied {
 		if _, err := tx.Exec(
 			`INSERT INTO schema_version (id, author, description, applied_at, checksum) VALUES (?, ?, ?, ?, ?)`,

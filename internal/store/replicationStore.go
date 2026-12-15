@@ -39,7 +39,12 @@ type ReplicationSnapshot struct {
 
 // Failed sends belong to the originating device until queued successfully.
 // Replicating them would leave stale failures on devices that import by ID.
-const replicableMessage = `(CASE WHEN json_valid(data) THEN COALESCE(json_extract(data, '$.send_error'), '') ELSE '' END) = ''`
+// A pending invitation is local to the receiving device. Once resolved, its
+// public receipt and any accepted group replicate through the existing channel.
+const replicableMessage = `(CASE WHEN json_valid(data) THEN
+ COALESCE(json_extract(data, '$.send_error'), '') = ''
+ AND COALESCE(json_extract(data, '$.group_invitation.status'), '') != 'pending'
+ ELSE 1 END)`
 
 func (s *SQLiteStore) ExportReplicationSnapshot() (ReplicationSnapshot, error) {
 	s.mu.Lock()

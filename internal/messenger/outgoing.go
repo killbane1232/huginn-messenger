@@ -8,6 +8,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
@@ -35,6 +36,9 @@ func (m *Messenger) prepareOutgoingMessage(message ChatMessage, filePaths []stri
 	message.AuthorKey = account.Key
 	if err := m.ctx.Err(); err != nil {
 		return nil, err
+	}
+	if message.GroupInvitation == nil && strings.HasPrefix(message.Text, invitePrefix) {
+		return nil, store.ErrInvitationInvalid
 	}
 	if message.ChatID == SavedMessagesChatID {
 		return m.prepareSavedMessage(message, filePaths)
@@ -92,7 +96,24 @@ func (m *Messenger) prepareOutgoingMessage(message ChatMessage, filePaths []stri
 	if peer.IsFake && peer.ID != "" {
 		msg.ChatID = peer.ID
 	}
-	payload, err := json.Marshal(MessagePayload{Revision: msg.Revision, RevisionID: msg.RevisionID, EditedAt: msg.EditedAt, Text: msg.Text, Timestamp: sentAt, Files: withoutLocalFilePaths(msg.Files), ReplyMarkup: msg.ReplyMarkup, ReplyParameters: msg.ReplyParameters, CallbackQuery: msg.CallbackQuery})
+	// Rebuild the legacy wire payload on retry from this profile's group,
+	// never from visible history. Only the encrypted chunks contain the keys.
+	wireText := msg.Text
+	if inv := msg.GroupInvitation; inv != nil {
+		if peer.IsFake || inv.Status != store.InvitationSent {
+			return nil, store.ErrInvitationInvalid
+		}
+		group, err := m.store.GetGroupChat(inv.UID)
+		if err != nil || group.Validate() != nil {
+			return nil, store.ErrInvitationInvalid
+		}
+		raw, err := json.Marshal(group)
+		if err != nil {
+			return nil, err
+		}
+		wireText = invitePrefix + string(raw)
+	}
+	payload, err := json.Marshal(MessagePayload{Revision: msg.Revision, RevisionID: msg.RevisionID, EditedAt: msg.EditedAt, Text: wireText, Timestamp: sentAt, Files: withoutLocalFilePaths(msg.Files), ReplyMarkup: msg.ReplyMarkup, ReplyParameters: msg.ReplyParameters, CallbackQuery: msg.CallbackQuery})
 	if err != nil {
 		return nil, fmt.Errorf("encode message: %w", err)
 	}
@@ -179,7 +200,7 @@ func (m *Messenger) deliverOutgoing(outgoing *outgoingMessage) {
 	peer, msg := outgoing.peer, outgoing.message
 	// The direct text frame cannot carry structured metadata. Deliver these
 	// messages through the durable encrypted chunk path, including for online peers.
-	if msg.Revision > 0 || msg.ReplyMarkup != nil || msg.CallbackQuery != nil || msg.ReplyParameters != nil {
+	if msg.GroupInvitation != nil || msg.Revision > 0 || msg.ReplyMarkup != nil || msg.CallbackQuery != nil || msg.ReplyParameters != nil {
 		m.distributeChunks(outgoing.chunks)
 		return
 	}
