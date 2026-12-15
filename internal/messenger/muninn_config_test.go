@@ -4,7 +4,6 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
-	"net/http/httptest"
 	"path/filepath"
 	"reflect"
 	"sync/atomic"
@@ -13,6 +12,7 @@ import (
 
 	"github.com/killbane1232/huginn-messenger/internal/config"
 	"github.com/killbane1232/huginn-messenger/internal/muninn"
+	"github.com/killbane1232/huginn-messenger/internal/rnstest"
 	"github.com/killbane1232/huginn-messenger/internal/store"
 )
 
@@ -24,7 +24,7 @@ func TestMuninnAddressUsesSavedConfigOrExplicitClient(t *testing.T) {
 		}
 		t.Run(name, func(t *testing.T) {
 			var registrations atomic.Int32
-			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			srv := rnstest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				if r.Method == http.MethodPost && r.URL.Path == "/api/v1/peers" {
 					registrations.Add(1)
 					w.WriteHeader(http.StatusCreated)
@@ -42,14 +42,14 @@ func TestMuninnAddressUsesSavedConfigOrExplicitClient(t *testing.T) {
 			addr := srv.URL
 			var client *muninn.Client
 			if explicit {
-				addr = "http://127.0.0.1:1"
-				client = muninn.NewClient(srv.URL)
+				addr = "rns://00000000000000000000000000000000"
+				client = testClient(srv.URL)
 			}
 			if err := st.SaveAppConfig(&config.Config{Username: "alice", MuninnAddr: addr}); err != nil {
 				t.Fatal(err)
 			}
 			st.Close()
-			m, err := New("alice", client, dbPath)
+			m, err := testMessenger("alice", client, dbPath)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -57,7 +57,7 @@ func TestMuninnAddressUsesSavedConfigOrExplicitClient(t *testing.T) {
 			if m.Config().MuninnAddr != srv.URL {
 				t.Fatalf("config address = %q, want %q", m.Config().MuninnAddr, srv.URL)
 			}
-			if err := m.Register(); err != nil {
+			if err := m.EnsureRegistered(); err != nil {
 				t.Fatal(err)
 			}
 			if registrations.Load() != 1 {
@@ -72,7 +72,7 @@ func TestMuninnAddressUsesSavedConfigOrExplicitClient(t *testing.T) {
 }
 
 func TestMissingMuninnAddressDoesNotUsePublicServer(t *testing.T) {
-	m, err := New("alice", nil, filepath.Join(t.TempDir(), "huginn.db"))
+	m, err := testMessenger("alice", nil, filepath.Join(t.TempDir(), "huginn.db"))
 	if m != nil {
 		m.Shutdown()
 		t.Fatal("created a messenger without a configured address")
@@ -83,8 +83,8 @@ func TestMissingMuninnAddressDoesNotUsePublicServer(t *testing.T) {
 }
 
 func TestRegistrationAdvertisesKnownMuninnServers(t *testing.T) {
-	registrations := make(chan muninn.RegisterRequest, 1)
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	registrations := make(chan muninn.RegisterRequest, 4)
+	srv := rnstest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodPost && r.URL.Path == "/api/v1/peers" {
 			var advertised muninn.RegisterRequest
 			if err := json.NewDecoder(r.Body).Decode(&advertised); err != nil {
@@ -103,20 +103,20 @@ func TestRegistrationAdvertisesKnownMuninnServers(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := st.SaveAppConfig(&config.Config{Username: "alice", MuninnAddr: "https://previous.example", MuninnServers: []string{"https://seed.example", "https://seed.example", srv.URL}}); err != nil {
+	if err := st.SaveAppConfig(&config.Config{Username: "alice", MuninnAddr: "rns://22222222222222222222222222222222", MuninnServers: []string{"rns://11111111111111111111111111111111", "rns://11111111111111111111111111111111", srv.URL}}); err != nil {
 		t.Fatal(err)
 	}
 	st.Close()
-	m, err := New("alice", muninn.NewClient(srv.URL), dbPath)
+	m, err := testMessenger("alice", testClient(srv.URL), dbPath)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer m.Shutdown()
-	if err := m.Register(); err != nil {
+	if err := m.EnsureRegistered(); err != nil {
 		t.Fatal(err)
 	}
 	advertised := <-registrations
-	want := []string{"https://seed.example", "https://previous.example"}
+	want := []string{"rns://22222222222222222222222222222222", "rns://11111111111111111111111111111111"}
 	if !reflect.DeepEqual(advertised.MuninnServers, want) {
 		t.Fatalf("hints = %v, want %v", advertised.MuninnServers, want)
 	}
@@ -128,8 +128,8 @@ func TestRegistrationAdvertisesKnownMuninnServers(t *testing.T) {
 
 func TestStartupSelectsFastestMuninnAndPersistsChoice(t *testing.T) {
 	var slowRegistrations, fastRegistrations atomic.Int32
-	server := func(delay time.Duration, registrations *atomic.Int32) *httptest.Server {
-		return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	server := func(delay time.Duration, registrations *atomic.Int32) *rnstest.Server {
+		return rnstest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			if r.URL.Path == "/health" {
 				time.Sleep(delay)
 				_, _ = w.Write([]byte(`{"status":"ok"}`))
@@ -147,7 +147,7 @@ func TestStartupSelectsFastestMuninnAndPersistsChoice(t *testing.T) {
 	defer slow.Close()
 	fast := server(time.Millisecond, &fastRegistrations)
 	defer fast.Close()
-	m, err := New("alice", muninn.NewClient(slow.URL), filepath.Join(t.TempDir(), "huginn.db"), WithMuninnServers([]string{fast.URL}))
+	m, err := testMessenger("alice", testClient(slow.URL), filepath.Join(t.TempDir(), "huginn.db"), WithMuninnServers([]string{fast.URL}))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -155,7 +155,7 @@ func TestStartupSelectsFastestMuninnAndPersistsChoice(t *testing.T) {
 	if m.Config().MuninnAddr != fast.URL {
 		t.Fatalf("selected = %s", m.Config().MuninnAddr)
 	}
-	if err := m.Register(); err != nil {
+	if err := m.EnsureRegistered(); err != nil {
 		t.Fatal(err)
 	}
 	if slowRegistrations.Load() != 0 || fastRegistrations.Load() != 1 {
@@ -173,8 +173,8 @@ func TestStartupSelectsFastestMuninnAndPersistsChoice(t *testing.T) {
 }
 
 func TestMuninnListOnlyStartupAndManualReplacement(t *testing.T) {
-	server := func() *httptest.Server {
-		return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	server := func() *rnstest.Server {
+		return rnstest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			_, _ = w.Write([]byte(`[]`))
 		}))
 	}
@@ -182,7 +182,7 @@ func TestMuninnListOnlyStartupAndManualReplacement(t *testing.T) {
 	defer first.Close()
 	defer second.Close()
 	dbPath := filepath.Join(t.TempDir(), "huginn.db")
-	m, err := New("alice", nil, dbPath, WithMuninnServers([]string{first.URL + "/", first.URL}))
+	m, err := testMessenger("alice", nil, dbPath, WithMuninnServers([]string{first.URL, first.URL}))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -200,7 +200,7 @@ func TestMuninnListOnlyStartupAndManualReplacement(t *testing.T) {
 		t.Fatalf("removed server was persisted again: %+v, %v", saved, err)
 	}
 	m.Shutdown()
-	m, err = New("alice", nil, dbPath)
+	m, err = testMessenger("alice", nil, dbPath)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -229,16 +229,88 @@ func TestExplicitMuninnListReplacesSavedServers(t *testing.T) {
 		t.Fatal(err)
 	}
 	st.Close()
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	server := rnstest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_, _ = w.Write([]byte(`[]`))
 	}))
 	defer server.Close()
-	m, err := New("alice", nil, dbPath, WithMuninnServers([]string{server.URL}))
+	m, err := testMessenger("alice", nil, dbPath, WithMuninnServers([]string{server.URL}))
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer m.Shutdown()
 	if got := m.Config(); got.MuninnAddr != server.URL || len(got.MuninnServers) != 0 {
 		t.Fatalf("explicit candidates did not replace saved ones: %+v", got)
+	}
+}
+
+func testClient(address string) *muninn.Client {
+	c := muninn.NewClient(address)
+	c.UseRNS(rnstest.Directory{})
+	return c
+}
+
+func testMessenger(name string, client *muninn.Client, dbPath string, opts ...MessengerOption) (*Messenger, error) {
+	return New(name, client, dbPath, append(opts, WithRNSNetwork(rnstest.NewEndpoint(dbPath)))...)
+}
+
+func TestUpgradeRequiresRNSAndPreservesAccount(t *testing.T) {
+	directory := rnstest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/v1/inbox/watch":
+			_, _ = w.Write([]byte(`{"cursor":"ok"}`))
+		default:
+			_, _ = w.Write([]byte("[]"))
+		}
+	}))
+	defer directory.Close()
+	path := filepath.Join(t.TempDir(), "existing.db")
+	const oldID = "40743c0e-e6f4-4dc5-a320-93e08952d132"
+	first, err := testMessenger("alice", testClient(directory.URL), path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, legacyID := first.AccountInfo(); legacyID != "" {
+		t.Fatal("new RNS user unexpectedly has a former endpoint")
+	}
+	key := first.Key
+	if err := first.SendMessageSync(SavedMessagesChatID, "keep my history", nil, 60); err != nil {
+		t.Fatal(err)
+	}
+	first.Shutdown()
+
+	st, err := store.New(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	legacy := &config.Config{Username: "alice", PeerID: oldID, MuninnAddr: "https://old.example", MuninnServers: []string{"http://alternate.example"}}
+	if err := st.SaveAppConfig(legacy); err != nil {
+		t.Fatal(err)
+	}
+	st.Close()
+	for _, c := range []*muninn.Client{nil, muninn.NewClient("https://old.example")} {
+		if m, err := testMessenger("new-name", c, path); !errors.Is(err, ErrMuninnAddressRequired) || m != nil {
+			t.Fatalf("invalid startup: %v", err)
+		}
+	}
+	if m, err := testMessenger("new-name", testClient(directory.URL), path, WithMuninnServers([]string{"https://explicit.example"})); !errors.Is(err, ErrMuninnAddressRequired) || m != nil {
+		t.Fatalf("accepted mixed list: %v", err)
+	}
+	for _, c := range []*muninn.Client{testClient(directory.URL), nil} {
+		m, err := testMessenger("new-name", c, path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		cfg := m.Config()
+		if _, _, legacyID := m.AccountInfo(); m.Key != key || m.Username != "alice" || legacyID != oldID || len(m.ID) != 32 || cfg.PeerID != m.ID || cfg.MuninnAddr != directory.URL || len(cfg.MuninnServers) != 0 {
+			t.Fatal("upgrade discarded account or retained obsolete routing information")
+		}
+		if history := m.GetMessages(SavedMessagesChatID); len(history) != 1 || history[0].Text != "keep my history" {
+			t.Fatal("lost saved history")
+		}
+		m.Shutdown()
+	}
+	other := Messenger{Key: "other:key", legacy: legacyDevice{Key: key, PeerID: oldID}}
+	if _, _, legacyID := other.AccountInfo(); legacyID != "" {
+		t.Fatal("device identifier leaked to another account")
 	}
 }

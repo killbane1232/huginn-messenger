@@ -25,6 +25,7 @@ type EditMessageRequest struct {
 }
 
 func (m *Messenger) EditMessage(req EditMessageRequest) (*ChatMessage, error) {
+	account := m.account()
 	m.messageEditMu.Lock()
 	defer m.messageEditMu.Unlock()
 	if req.MessageID == "" || (req.Text == nil && len(req.ReplyMarkup) == 0) {
@@ -51,7 +52,7 @@ func (m *Messenger) EditMessage(req EditMessageRequest) (*ChatMessage, error) {
 		if err := json.Unmarshal(previous, &msg); err != nil {
 			return nil, err
 		}
-		if (msg.AuthorKey != "" && msg.AuthorKey != m.Key) || msg.From != m.Username || msg.Hidden || msg.CallbackQuery != nil {
+		if (msg.AuthorKey != "" && msg.AuthorKey != account.Key) || msg.From != account.Username || msg.Hidden || msg.CallbackQuery != nil {
 			return nil, fmt.Errorf("only your own messages can be edited")
 		}
 		if req.ChatID != "" && req.ChatID != msg.ChatID {
@@ -73,7 +74,7 @@ func (m *Messenger) EditMessage(req EditMessageRequest) (*ChatMessage, error) {
 			return nil, fmt.Errorf("message text is empty")
 		}
 		now := time.Now().UTC()
-		msg.AuthorKey, msg.Revision, msg.RevisionID, msg.EditedAt = m.Key, msg.Revision+1, uuid.NewString(), &now
+		msg.AuthorKey, msg.Revision, msg.RevisionID, msg.EditedAt = account.Key, msg.Revision+1, uuid.NewString(), &now
 		transportID := ""
 		var chunks []store.PendingChunk
 		if msg.ChatID != SavedMessagesChatID && msg.SendError == "" {
@@ -96,7 +97,7 @@ func (m *Messenger) EditMessage(req EditMessageRequest) (*ChatMessage, error) {
 				return nil, err
 			}
 			transportID = msg.RevisionID
-			envelopes, err := chunk.SplitAndEncrypt(transportID, m.ID, peer.ID, payload, key, m.signPrivate)
+			envelopes, err := chunk.SplitAndEncrypt(transportID, m.ID, peer.ID, payload, key, account.signPrivate)
 			if err != nil {
 				return nil, err
 			}
@@ -128,6 +129,7 @@ func (m *Messenger) EditMessage(req EditMessageRequest) (*ChatMessage, error) {
 }
 
 func (m *Messenger) receiveMessageEdit(transportID, sender, chat string, edit *store.MessageEdit) error {
+	account := m.account()
 	if edit.MessageID == "" || edit.Revision <= 0 || edit.RevisionID != transportID || edit.EditedAt.IsZero() {
 		return fmt.Errorf("invalid message edit")
 	}
@@ -141,7 +143,7 @@ func (m *Messenger) receiveMessageEdit(transportID, sender, chat string, edit *s
 	if err := markup.Validate(); err != nil {
 		return err
 	}
-	data, changed, err := m.store.ReceiveMessageEdit(transportID, sender, chat, m.Key, *edit)
+	data, changed, err := m.store.ReceiveMessageEdit(transportID, sender, chat, account.Key, *edit)
 	if err != nil {
 		return err
 	}

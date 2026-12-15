@@ -30,7 +30,7 @@ func TestFailedOutgoingPersistsAndRetriesWithoutDuplicates(t *testing.T) {
 			name = "attachment"
 		}
 		t.Run(name, func(t *testing.T) {
-			m := newDeliveryTestMessenger(t, "http://127.0.0.1:1")
+			m := newDeliveryTestMessenger(t, "rns://00000000000000000000000000000000")
 			// Keep delivery queued so the test can inspect its durable payload.
 			m.async = newAsyncPool(m.ctx, 0, 1)
 			events := m.SubscribeMessages()
@@ -109,7 +109,7 @@ func TestFailedOutgoingPersistsAndRetriesWithoutDuplicates(t *testing.T) {
 }
 
 func TestFailedOutgoingDeletionSurvivesRestart(t *testing.T) {
-	m := newDeliveryTestMessenger(t, "http://127.0.0.1:1")
+	m := newDeliveryTestMessenger(t, "rns://00000000000000000000000000000000")
 	if err := m.SendMessage("missing", "delete me", nil, 0); err != nil {
 		t.Fatal(err)
 	}

@@ -7,7 +7,6 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"net/http"
-	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"testing"
@@ -16,6 +15,7 @@ import (
 	"github.com/killbane1232/huginn-messenger/internal/chunk"
 	"github.com/killbane1232/huginn-messenger/internal/crypto"
 	"github.com/killbane1232/huginn-messenger/internal/muninn"
+	"github.com/killbane1232/huginn-messenger/internal/rnstest"
 	"github.com/killbane1232/huginn-messenger/internal/store"
 )
 
@@ -74,7 +74,7 @@ func TestDownloadedFileHistorySurvivesRestartWithoutReadyEvent(t *testing.T) {
 }
 
 func TestOrdinaryFileDownloadResumesAfterRestart(t *testing.T) {
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srv := rnstest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write([]byte(`[]`))
 	}))
@@ -138,7 +138,7 @@ func TestOrdinaryFileDownloadResumesAfterRestart(t *testing.T) {
 	m := newFileDownloadTestMessenger(db, dir)
 	m.Username, m.Key = "receiver", "receiver:key"
 	m.ctx = context.Background()
-	m.muninnClient = muninn.NewClient(srv.URL)
+	m.muninnClient = testClient(srv.URL)
 	m.peersMap = map[string]muninn.Peer{sender.Key(): sender}
 	// Execute queued jobs deterministically, without starting unrelated background loops.
 	m.async = &asyncPool{ctx: m.ctx, jobs: make(chan func(), 10)}
@@ -288,5 +288,24 @@ func newFileDownloadTestMessenger(db *store.SQLiteStore, downloadsDir string) *M
 		downloadsDir:         downloadsDir,
 		pendingFileDownloads: make(map[string]*pendingFileDownload),
 		processingMsg:        make(map[string]bool),
+	}
+}
+
+func TestMissingFileChunksReadDirectoryOncePerPass(t *testing.T) {
+	reads := 0
+	srv := rnstest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/v1/files/file/chunks" {
+			reads++
+		}
+		_, _ = w.Write([]byte("[]"))
+	}))
+	defer srv.Close()
+	m := newDeliveryTestMessenger(t, srv.URL)
+	file := FileMeta{FileID: "file", TotalChunks: 32}
+	for pass := 1; pass <= 2; pass++ {
+		m.requestMissingFileChunks(m.ctx, file, nil, "sender:key", "")
+		if reads != pass {
+			t.Fatalf("manifest requests after pass %d: %d", pass, reads)
+		}
 	}
 }

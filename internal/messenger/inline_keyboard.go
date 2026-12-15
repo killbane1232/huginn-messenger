@@ -89,13 +89,14 @@ func (m *Messenger) SendMessageResult(to, text string, files []string, ttl int, 
 }
 
 func (m *Messenger) SendMessageWithOptions(to, text string, files []string, ttl int, options MessageOptions) (*ChatMessage, error) {
+	account := m.account()
 	if err := options.ReplyMarkup.Validate(); err != nil {
 		return nil, err
 	}
 	if err := options.ReplyParameters.Validate(); err != nil {
 		return nil, err
 	}
-	msg := ChatMessage{MsgID: uuid.NewString(), From: m.Username, ChatID: to, Text: text, Timestamp: time.Now().UTC(), ReplyMarkup: options.ReplyMarkup, ReplyParameters: options.ReplyParameters}
+	msg := ChatMessage{MsgID: uuid.NewString(), From: account.Username, ChatID: to, Text: text, Timestamp: time.Now().UTC(), ReplyMarkup: options.ReplyMarkup, ReplyParameters: options.ReplyParameters}
 	return m.queueMessage(msg, files, ttl)
 }
 
@@ -117,6 +118,7 @@ func (m *Messenger) SendCallback(messageID string, row, column, ttl int) error {
 }
 
 func (m *Messenger) SendCallbackRequest(req CallbackRequest, ttl int) error {
+	account := m.account()
 	messageID, row, column := req.MessageID, req.Row, req.Column
 	data, err := m.store.GetMessage(messageID)
 	if err != nil {
@@ -134,7 +136,7 @@ func (m *Messenger) SendCallbackRequest(req CallbackRequest, ttl int) error {
 		return fmt.Errorf("callback button not found")
 	}
 	sender, err := m.store.GetMessageSender(messageID)
-	if err != nil || sender == m.Key || original.From == m.Username || original.ChatID == SavedMessagesChatID || original.SendError != "" {
+	if err != nil || sender == account.Key || original.From == account.Username || original.ChatID == SavedMessagesChatID || original.SendError != "" {
 		return fmt.Errorf("cannot press a button on an outgoing message")
 	}
 	if m.findPeerByKey(sender) == nil {
@@ -143,7 +145,7 @@ func (m *Messenger) SendCallbackRequest(req CallbackRequest, ttl int) error {
 	button := markup.InlineKeyboard[row][column]
 	id := uuid.NewString()
 	_, err = m.queueMessage(ChatMessage{
-		MsgID: id, From: m.Username, ChatID: sender, Timestamp: time.Now().UTC(), Hidden: true,
+		MsgID: id, From: account.Username, ChatID: sender, Timestamp: time.Now().UTC(), Hidden: true,
 		ReplyParameters: &ReplyParameters{MessageID: messageID},
 		CallbackQuery:   &CallbackQuery{ID: id, Data: button.CallbackData, ButtonText: button.Text, MessageRevision: original.Revision, MessageRevisionID: original.RevisionID},
 	}, nil, ttl)

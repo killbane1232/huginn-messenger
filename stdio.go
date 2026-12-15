@@ -32,7 +32,8 @@ func serveStdio(m *messenger.Messenger, input io.Reader, output io.Writer) error
 		if err == nil {
 			switch req.Op {
 			case "info":
-				result = map[string]any{"peer_id": m.ID, "key": m.Key, "config": m.Config(), "connected": m.IsMuninnConnected()}
+				_, key, _ := m.AccountInfo()
+				result = map[string]any{"peer_id": m.ID, "key": key, "config": m.Config(), "connected": m.IsMuninnConnected()}
 			case "peers":
 				result = m.SearchPeers(req.Text)
 			case "send":

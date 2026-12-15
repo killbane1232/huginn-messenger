@@ -3,7 +3,6 @@ package messenger
 import (
 	"encoding/json"
 	"net/http"
-	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"sync/atomic"
@@ -13,6 +12,7 @@ import (
 	"github.com/killbane1232/huginn-messenger/internal/chunk"
 	"github.com/killbane1232/huginn-messenger/internal/crypto"
 	"github.com/killbane1232/huginn-messenger/internal/muninn"
+	"github.com/killbane1232/huginn-messenger/internal/rnstest"
 )
 
 func TestOfflineRecipientUsesLocalIdentity(t *testing.T) {
@@ -34,7 +34,7 @@ func TestOfflineRecipientUsesLocalIdentity(t *testing.T) {
 			}
 			t.Run(response.name+"/"+source, func(t *testing.T) {
 				var requests atomic.Int32
-				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				srv := rnstest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 					requests.Add(1)
 					w.WriteHeader(response.status)
 					_, _ = w.Write([]byte(response.body))
@@ -136,7 +136,7 @@ func TestOfflineRecipientUsesLocalIdentity(t *testing.T) {
 }
 
 func TestPeerUpdatesPersistAndRetainKeys(t *testing.T) {
-	m := newDeliveryTestMessenger(t, "http://127.0.0.1:1")
+	m := newDeliveryTestMessenger(t, "rns://00000000000000000000000000000000")
 	const key = "alice:signature"
 	m.upsertPeer("first-endpoint", key, "alice", "first-key", "signature", time.Now(), 120, false)
 	m.upsertPeer("second-endpoint", key, "alice", "updated-key", "signature", time.Now(), 120, false)
@@ -153,7 +153,7 @@ func TestPeerUpdatesPersistAndRetainKeys(t *testing.T) {
 }
 
 func TestOfflineRecipientAfterMessengerRestart(t *testing.T) {
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srv := rnstest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/health" {
 			_, _ = w.Write([]byte(`{"status":"ok"}`))
 			return
@@ -163,13 +163,13 @@ func TestOfflineRecipientAfterMessengerRestart(t *testing.T) {
 	defer srv.Close()
 	receiver := newDeliveryTestMessenger(t, srv.URL)
 	dbPath := filepath.Join(t.TempDir(), "sender.db")
-	first, err := New("sender", muninn.NewClient(srv.URL), dbPath, WithICEServers(nil))
+	first, err := testMessenger("sender", testClient(srv.URL), dbPath)
 	if err != nil {
 		t.Fatal(err)
 	}
 	first.upsertPeer(receiver.ID, receiver.Key, receiver.Username, crypto.EncodeKey(receiver.encPublic), crypto.EncodeKey(receiver.signPublic), time.Now(), 120, false)
 	first.Shutdown()
-	restarted, err := New("sender", muninn.NewClient(srv.URL), dbPath, WithICEServers(nil))
+	restarted, err := testMessenger("sender", testClient(srv.URL), dbPath)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -188,8 +188,8 @@ func TestOfflineRecipientAfterMessengerRestart(t *testing.T) {
 }
 
 func TestRetryFailedMessageUsesStoredOfflineRecipient(t *testing.T) {
-	m := newDeliveryTestMessenger(t, "http://127.0.0.1:1")
-	receiver := newDeliveryTestMessenger(t, "http://127.0.0.1:1")
+	m := newDeliveryTestMessenger(t, "rns://00000000000000000000000000000000")
+	receiver := newDeliveryTestMessenger(t, "rns://00000000000000000000000000000000")
 	m.async = newAsyncPool(m.ctx, 0, 1)
 	if err := m.SendMessage(receiver.Key, "retry offline", nil, 3600); err != nil {
 		t.Fatal(err)
@@ -211,8 +211,8 @@ func TestRetryFailedMessageUsesStoredOfflineRecipient(t *testing.T) {
 }
 
 func TestOfflineSenderCanBeVerifiedFromStoredContact(t *testing.T) {
-	receiver := newDeliveryTestMessenger(t, "http://127.0.0.1:1")
-	sender := newDeliveryTestMessenger(t, "http://127.0.0.1:1")
+	receiver := newDeliveryTestMessenger(t, "rns://00000000000000000000000000000000")
+	sender := newDeliveryTestMessenger(t, "rns://00000000000000000000000000000000")
 	if err := receiver.store.StorePeer(sender.Username, sender.Key, crypto.EncodeKey(sender.encPublic), crypto.EncodeKey(sender.signPublic), time.Now(), false); err != nil {
 		t.Fatal(err)
 	}

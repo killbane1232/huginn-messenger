@@ -25,12 +25,14 @@ type outgoingMessage struct {
 }
 
 func (m *Messenger) prepareOutgoing(to, text string, filePaths []string, ttl int) (*outgoingMessage, error) {
-	msg := ChatMessage{MsgID: uuid.NewString(), From: m.Username, ChatID: to, Text: text, Timestamp: time.Now().UTC()}
+	account := m.account()
+	msg := ChatMessage{MsgID: uuid.NewString(), From: account.Username, ChatID: to, Text: text, Timestamp: time.Now().UTC()}
 	return m.prepareOutgoingMessage(msg, filePaths, ttl, false)
 }
 
 func (m *Messenger) prepareOutgoingMessage(message ChatMessage, filePaths []string, ttl int, retry bool) (*outgoingMessage, error) {
-	message.AuthorKey = m.Key
+	account := m.account()
+	message.AuthorKey = account.Key
 	if err := m.ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -89,7 +91,7 @@ func (m *Messenger) prepareOutgoingMessage(message ChatMessage, filePaths []stri
 	if err != nil {
 		return nil, fmt.Errorf("encode message: %w", err)
 	}
-	envelopes, err := chunk.SplitAndEncrypt(msg.MsgID, m.ID, peer.ID, payload, recipientKey, m.signPrivate)
+	envelopes, err := chunk.SplitAndEncrypt(msg.MsgID, m.ID, peer.ID, payload, recipientKey, account.signPrivate)
 	if err != nil {
 		return nil, fmt.Errorf("encrypt message: %w", err)
 	}
@@ -128,6 +130,7 @@ func (m *Messenger) publishOutgoing(msg ChatMessage) {
 }
 
 func (m *Messenger) prepareFileChunks(path string, created time.Time, ttl int) (*FileMeta, []store.PendingChunk, error) {
+	account := m.account()
 	data, err := os.ReadFile(path)
 	if err != nil {
 		return nil, nil, fmt.Errorf("cannot read attachment")
@@ -137,7 +140,7 @@ func (m *Messenger) prepareFileChunks(path string, created time.Time, ttl int) (
 		return nil, nil, err
 	}
 	id := uuid.NewString()
-	envelopes, err := chunk.SplitAndEncryptFile(id, m.ID, data, key, m.signPrivate)
+	envelopes, err := chunk.SplitAndEncryptFile(id, m.ID, data, key, account.signPrivate)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -150,6 +153,7 @@ func (m *Messenger) prepareFileChunks(path string, created time.Time, ttl int) (
 }
 
 func (m *Messenger) pendingEnvelopes(envelopes []chunk.Envelope, recipient string, created time.Time, ttl int, persist bool) ([]store.PendingChunk, error) {
+	account := m.account()
 	result := make([]store.PendingChunk, 0, len(envelopes))
 	for _, envelope := range envelopes {
 		data, err := chunk.MarshalEnvelope(envelope)
@@ -157,8 +161,8 @@ func (m *Messenger) pendingEnvelopes(envelopes []chunk.Envelope, recipient strin
 			return nil, err
 		}
 		hash := chunk.RegisteredHash(data)
-		signature := crypto.Sign(m.signPrivate, []byte(fmt.Sprintf("muninn/expected/v1\n%s\n%d\n%s", envelope.MessageID, envelope.ChunkIndex, hash)))
-		result = append(result, store.PendingChunk{FileID: envelope.MessageID, ChunkIndex: envelope.ChunkIndex, RecipientID: recipient, SenderID: m.Key, Data: data, Hash: hash, Signature: crypto.EncodeKey(signature), CreatedAt: created, TTLSeconds: ttl, Persist: persist})
+		signature := crypto.Sign(account.signPrivate, []byte(fmt.Sprintf("muninn/expected/v1\n%s\n%d\n%s", envelope.MessageID, envelope.ChunkIndex, hash)))
+		result = append(result, store.PendingChunk{FileID: envelope.MessageID, ChunkIndex: envelope.ChunkIndex, RecipientID: recipient, SenderID: account.Key, Data: data, Hash: hash, Signature: crypto.EncodeKey(signature), CreatedAt: created, TTLSeconds: ttl, Persist: persist})
 	}
 	return result, nil
 }
@@ -168,7 +172,7 @@ func (m *Messenger) deliverOutgoing(outgoing *outgoingMessage) {
 		return
 	}
 	peer, msg := outgoing.peer, outgoing.message
-	// The legacy RTC text frame cannot carry structured metadata. Deliver these
+	// The direct text frame cannot carry structured metadata. Deliver these
 	// messages through the durable encrypted chunk path, including for online peers.
 	if msg.Revision > 0 || msg.ReplyMarkup != nil || msg.CallbackQuery != nil || msg.ReplyParameters != nil {
 		m.distributeChunks(outgoing.chunks)
@@ -186,7 +190,7 @@ func (m *Messenger) deliverOutgoing(outgoing *outgoingMessage) {
 			}
 		}
 		if m.IsPeerConnected(peer.ID) {
-			if err := m.rtcManager.SendMessage(peer.ID, msg.Text, msg.Timestamp, msg.MsgID); err != nil {
+			if err := m.transport.SendMessage(peer.ID, msg.Text, msg.Timestamp, msg.MsgID); err != nil {
 				log.Printf("direct send %s deferred to durable queue: %v", msg.MsgID, err)
 			}
 		}

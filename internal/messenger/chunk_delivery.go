@@ -6,11 +6,11 @@ import (
 	"time"
 
 	"github.com/killbane1232/huginn-messenger/internal/muninn"
+	"github.com/killbane1232/huginn-messenger/internal/protocol"
 	"github.com/killbane1232/huginn-messenger/internal/store"
-	"github.com/killbane1232/huginn-messenger/internal/webrtc"
 )
 
-// Keep each WebRTC frame comfortably below the default SCTP message limit.
+// Bound the amount of data submitted in a single RNS storage RPC.
 const chunkDeliveryBatchSize = 16
 
 func remainingChunkTTL(c store.PendingChunk) int {
@@ -90,20 +90,20 @@ func (m *Messenger) distributeChunksForRecipient(recipient string, chunks []stor
 			}
 			for start := 0; start < len(parts); start += chunkDeliveryBatchSize {
 				end := min(start+chunkDeliveryBatchSize, len(parts))
-				batch := webrtc.ChunkStoreBatchRequest{}
+				batch := protocol.ChunkStoreBatchRequest{}
 				var pending []store.PendingChunk
 				for _, c := range parts[start:end] {
 					ttl := remainingChunkTTL(c)
 					if ttl <= 0 {
 						continue
 					}
-					batch.Chunks = append(batch.Chunks, webrtc.ChunkStoreRequest{FileID: c.FileID, ChunkIndex: c.ChunkIndex, Data: c.Data, SenderID: c.SenderID, RecipientID: c.RecipientID, Hash: c.Hash, Signature: c.Signature, TTLSeconds: ttl})
+					batch.Chunks = append(batch.Chunks, protocol.ChunkStoreRequest{FileID: c.FileID, ChunkIndex: c.ChunkIndex, Data: c.Data, SenderID: c.SenderID, RecipientID: c.RecipientID, Hash: c.Hash, Signature: c.Signature, TTLSeconds: ttl})
 					pending = append(pending, c)
 				}
 				if len(batch.Chunks) == 0 {
 					continue
 				}
-				if err := m.rtcManager.SendChunkStoreBatchConfirmed(m.ctx, peer.ID, batch); err != nil {
+				if err := m.transport.SendChunkStoreBatchConfirmed(m.ctx, peer.ID, batch); err != nil {
 					log.Printf("chunk batch %s awaits storage confirmation: %v", fileID, err)
 					continue
 				}

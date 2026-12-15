@@ -70,12 +70,12 @@ func removeInstance(handle int64) {
 //
 //export messenger_create
 func messenger_create(username, muninnAddr, dbPath, chunkTTL, reserved1, reserved2, reserved3 *C.char) C.long {
-	return createMessenger(C.GoString(username), C.GoString(muninnAddr), C.GoString(dbPath), C.GoString(chunkTTL), "", nil, nil)
+	return createMessenger(C.GoString(username), C.GoString(muninnAddr), C.GoString(dbPath), C.GoString(chunkTTL), "", nil, "")
 }
 
 //export messenger_create_with_peer_flag
 func messenger_create_with_peer_flag(username, muninnAddr, dbPath, chunkTTL, reserved1, reserved2, reserved3, peerFlag *C.char) C.long {
-	return createMessenger(C.GoString(username), C.GoString(muninnAddr), C.GoString(dbPath), C.GoString(chunkTTL), C.GoString(peerFlag), nil, nil)
+	return createMessenger(C.GoString(username), C.GoString(muninnAddr), C.GoString(dbPath), C.GoString(chunkTTL), C.GoString(peerFlag), nil, "")
 }
 
 // messenger_create_with_config receives the full candidate list before startup
@@ -90,14 +90,14 @@ func messenger_create_with_config(jsonConfig, dbPath *C.char) C.long {
 	if err := json.Unmarshal([]byte(C.GoString(jsonConfig)), &cfg); err != nil {
 		return -3
 	}
-	return createMessengerOwned(cfg.ReplaceExisting, cfg.Username, cfg.MuninnAddr, C.GoString(dbPath), cfg.ChunkTTL, cfg.PeerFlag, cfg.MuninnServers, cfg.MuninnICE, cfg.RNSConfig)
+	return createMessengerOwned(cfg.ReplaceExisting, cfg.Username, cfg.MuninnAddr, C.GoString(dbPath), cfg.ChunkTTL, cfg.PeerFlag, cfg.MuninnServers, cfg.RNSConfig)
 }
 
-func createMessenger(goUser, goMuninn, goDB, goTTL, requestedPeerFlag string, servers []string, profiles map[string]config.ICEConfig, rnsConfigs ...string) C.long {
-	return createMessengerOwned(false, goUser, goMuninn, goDB, goTTL, requestedPeerFlag, servers, profiles, rnsConfigs...)
+func createMessenger(goUser, goMuninn, goDB, goTTL, requestedPeerFlag string, servers []string, rnsConfig string) C.long {
+	return createMessengerOwned(false, goUser, goMuninn, goDB, goTTL, requestedPeerFlag, servers, rnsConfig)
 }
 
-func createMessengerOwned(replaceExisting bool, goUser, goMuninn, goDB, goTTL, requestedPeerFlag string, servers []string, profiles map[string]config.ICEConfig, rnsConfigs ...string) C.long {
+func createMessengerOwned(replaceExisting bool, goUser, goMuninn, goDB, goTTL, requestedPeerFlag string, servers []string, rnsConfig string) C.long {
 	instanceLifecycleMu.Lock()
 	defer instanceLifecycleMu.Unlock()
 	if goUser == "" {
@@ -117,6 +117,13 @@ func createMessengerOwned(replaceExisting bool, goUser, goMuninn, goDB, goTTL, r
 	absDB, err := filepath.Abs(goDB)
 	if err == nil {
 		goDB = absDB
+	}
+	candidates := servers
+	if goMuninn != "" {
+		candidates = append([]string{goMuninn}, servers...)
+	}
+	if _, err := muninn.NormalizeServers(candidates); err != nil {
+		return -4
 	}
 	if replaceExisting {
 		// Opt-in ownership transfer is scoped to this database; another client's
@@ -147,18 +154,14 @@ func createMessengerOwned(replaceExisting bool, goUser, goMuninn, goDB, goTTL, r
 		mc = muninn.NewClient(cfg.MuninnAddr)
 	}
 
-	mOpts := []messenger.MessengerOption{
-		messenger.WithPeerFlag(peerFlag),
+	var mOpts []messenger.MessengerOption
+	if requestedPeerFlag != "" {
+		mOpts = append(mOpts, messenger.WithPeerFlag(peerFlag))
 	}
 	if servers != nil {
 		mOpts = append(mOpts, messenger.WithMuninnServers(servers))
 	}
-	if profiles != nil {
-		mOpts = append(mOpts, messenger.WithMuninnICE(profiles))
-	}
-	if len(rnsConfigs) > 0 {
-		mOpts = append(mOpts, messenger.WithRNSConfig(rnsConfigs[0]))
-	}
+	mOpts = append(mOpts, messenger.WithRNSConfig(rnsConfig))
 	m, err := messenger.New(cfg.Username, mc, cfg.DBPath, mOpts...)
 	if err != nil {
 		if errors.Is(err, messenger.ErrMuninnAddressRequired) {
@@ -170,7 +173,6 @@ func createMessengerOwned(replaceExisting bool, goUser, goMuninn, goDB, goTTL, r
 
 	storedCfg := m.Config()
 	cfg.RNSConfig = storedCfg.RNSConfig
-	cfg.MuninnICE = config.CloneMuninnICE(storedCfg.MuninnICE)
 	cfg.MuninnServers = append([]string(nil), storedCfg.MuninnServers...)
 	if storedCfg.Username != "" {
 		cfg.Username = storedCfg.Username
@@ -198,12 +200,6 @@ func createMessengerOwned(replaceExisting bool, goUser, goMuninn, goDB, goTTL, r
 		log.Printf("save config to db: %v", err)
 	}
 	log.Printf("config loaded from db, username=%s", cfg.Username)
-
-	go func() {
-		if err := m.Register(); err != nil {
-			log.Printf("messenger_create: register warning: %v", err)
-		}
-	}()
 
 	inst := &instance{
 		m:      m,
@@ -237,20 +233,11 @@ func (inst *instance) eventLoop() {
 	defer inst.m.UnsubscribePeers(peerCh)
 	defer inst.m.UnsubscribeMessages(msgCh)
 	defer inst.m.UnsubscribeFileReady(fileReadyCh)
-	var connectionTicks <-chan time.Time
-	if !inst.m.IsRNS() {
-		ticker := time.NewTicker(250 * time.Millisecond)
-		defer ticker.Stop()
-		connectionTicks = ticker.C
-	}
 	lastConnection := ""
 	inst.pushConnectionState(&lastConnection)
 
 	for {
 		select {
-		case <-connectionTicks:
-			inst.pushConnectionState(&lastConnection)
-
 		case <-inst.m.ConnectionChanges():
 			inst.pushConnectionState(&lastConnection)
 
@@ -282,7 +269,7 @@ func (inst *instance) eventLoop() {
 
 // Retry a changed status if the event queue was full, so the UI cannot remain
 // stuck in an old state after a burst of messages. Sampling only reads local
-// WebSocket state; it never probes the server or blocks the UI on network I/O.
+// RNS inbox state without probing the server or blocking the UI on network I/O.
 func (inst *instance) pushConnectionState(last *string) {
 	state := "connecting"
 	if inst.m.IsMuninnConnected() {
@@ -339,11 +326,15 @@ func messenger_get_me(handle C.long) *C.char {
 	if inst == nil {
 		return errorJSON("invalid handle")
 	}
+	username, key, legacy := inst.m.AccountInfo()
 	resp := map[string]string{
 		"id":       inst.m.ID,
-		"username": inst.m.Username,
-		"peer_id":  inst.cfg.PeerID,
-		"peer_key": inst.m.Key,
+		"username": username,
+		"peer_id":  inst.m.ID,
+		"peer_key": key,
+	}
+	if legacy != "" {
+		resp["legacy_peer_id"] = legacy
 	}
 	data, _ := json.Marshal(resp)
 	return C.CString(string(data))
@@ -606,7 +597,6 @@ func messenger_get_config(handle C.long) *C.char {
 	resp := map[string]interface{}{
 		"rns_config":     cfg.RNSConfig,
 		"muninn_servers": cfg.MuninnServers,
-		"muninn_ice":     cfg.MuninnICE,
 		"username":       cfg.Username,
 		"peer_id":        cfg.PeerID,
 		"muninn":         cfg.MuninnAddr,
@@ -624,13 +614,11 @@ func messenger_save_config(handle C.long, jsonConfig *C.char) *C.char {
 		return errorJSON("invalid handle")
 	}
 	var req struct {
-		RNSConfig     *string                     `json:"rns_config"`
-		Username      string                      `json:"username"`
-		PeerID        string                      `json:"peer_id"`
-		Muninn        string                      `json:"muninn"`
-		MuninnServers *[]string                   `json:"muninn_servers"`
-		MuninnICE     map[string]config.ICEConfig `json:"muninn_ice"`
-		ChunkTTL      string                      `json:"chunk_ttl"`
+		RNSConfig     *string   `json:"rns_config"`
+		Username      string    `json:"username"`
+		Muninn        string    `json:"muninn"`
+		MuninnServers *[]string `json:"muninn_servers"`
+		ChunkTTL      string    `json:"chunk_ttl"`
 	}
 	if err := json.Unmarshal([]byte(C.GoString(jsonConfig)), &req); err != nil {
 		return errorJSON("bad request: " + err.Error())
@@ -639,17 +627,11 @@ func messenger_save_config(handle C.long, jsonConfig *C.char) *C.char {
 	if req.RNSConfig != nil {
 		cfg.RNSConfig = *req.RNSConfig
 	}
-	if req.MuninnICE != nil {
-		cfg.MuninnICE = config.CloneMuninnICE(req.MuninnICE)
-	}
 	if req.MuninnServers != nil {
 		cfg.MuninnServers = append([]string(nil), (*req.MuninnServers)...)
 	}
 	if req.Username != "" {
 		cfg.Username = req.Username
-	}
-	if req.PeerID != "" {
-		cfg.PeerID = req.PeerID
 	}
 	if req.Muninn != "" {
 		cfg.MuninnAddr = req.Muninn
@@ -665,7 +647,7 @@ func messenger_save_config(handle C.long, jsonConfig *C.char) *C.char {
 }
 
 // readEvent repairs a dropped state event once the bounded queue is drained.
-// This needs no periodic sampler in RNS mode.
+// The inbox loop publishes changes, so no periodic sampling is needed.
 func (inst *instance) readEvent() (Event, bool) {
 	inst.eventMu.Lock()
 	defer inst.eventMu.Unlock()

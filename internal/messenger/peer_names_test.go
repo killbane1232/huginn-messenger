@@ -3,16 +3,17 @@ package messenger
 import (
 	"encoding/json"
 	"net/http"
-	"net/http/httptest"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/killbane1232/huginn-messenger/internal/rnstest"
 )
 
 func TestPrivatePeerNamesSearchRefreshAndRelogin(t *testing.T) {
 	var requests atomic.Int32
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { requests.Add(1); w.Write([]byte("[]")) }))
+	server := rnstest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { requests.Add(1); w.Write([]byte("[]")) }))
 	defer server.Close()
 	m := newDeliveryTestMessenger(t, server.URL)
 	m.peerSubs = make(map[string]chan struct{})

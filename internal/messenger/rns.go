@@ -8,8 +8,7 @@ import (
 	"github.com/killbane1232/huginn-messenger/internal/muninn"
 )
 
-// WithRNSConfig selects an RNS config file. rns:// Muninn addresses enable
-// native RNS for both directory requests and all peer traffic, including FFI.
+// WithRNSConfig selects the interface configuration for the embedded RNS node.
 func WithRNSConfig(path string) MessengerOption {
 	return func(o *messengerOpts) { o.rnsConfig = path }
 }

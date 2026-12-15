@@ -187,7 +187,7 @@ func main() {
 	bCfg := config("b", ports[1], ports[2], true)
 	aCfg := config("a", ports[0], ports[1], true)
 	startServer := func(name, cfg string) *process {
-		return start(name, server, nil, []string{"MUNINN_RNS_CONFIG=" + cfg, "MUNINN_STORE_DSN=" + filepath.Join(root, name, "muninn.db"), "MUNINN_TRANSPORT=rns"}, false)
+		return start(name, server, nil, []string{"MUNINN_RNS_CONFIG=" + cfg, "MUNINN_STORE_DSN=" + filepath.Join(root, name, "muninn.db")}, false)
 	}
 	startServer("c", cCfg)
 	startServer("b", bCfg)
@@ -206,9 +206,19 @@ func main() {
 	alice, bob, carol := startClient("alice"), startClient("bob"), startClient("carol")
 	aliceKey := alice.call("info", nil).(map[string]any)["key"].(string)
 	bobKey := bob.call("info", nil).(map[string]any)["key"].(string)
-	wait("native directory over multi-hop RNS", func() bool { list := alice.call("peers", map[string]any{"text": "bob"}).([]any); return len(list) > 0 })
+	// The contact list is local. Resolve Bob by his shared key only after
+	// all participants have registered with the common RNS directory.
+	for _, client := range []*process{alice, bob, carol} {
+		wait(client.name+" registered over RNS", func() bool {
+			return client.call("info", nil).(map[string]any)["connected"] == true
+		})
+	}
 	alice.call("send", map[string]any{"to": bobKey, "text": "native Go online"})
 	wait("online message", func() bool { return contains(bob, aliceKey, "native Go online") })
+	wait("resolved contact saved locally", func() bool {
+		peers, _ := alice.call("peers", map[string]any{"text": bobKey}).([]any)
+		return len(peers) == 1
+	})
 	sample := make([]byte, 128<<10)
 	_, err := rand.Read(sample)
 	must(err)

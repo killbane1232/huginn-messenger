@@ -9,9 +9,12 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/killbane1232/huginn-messenger/internal/rnsnet"
 )
 
 var ErrPeerNotFound = errors.New("peer not found")
@@ -24,12 +27,6 @@ const (
 	PeerFlagVeryThick PeerFlag = "very_thick"
 )
 
-type Signal struct {
-	From string `json:"from"`
-	Type string `json:"type"`
-	Data string `json:"data"`
-}
-
 type Client struct {
 	endpointMu     sync.RWMutex
 	selectionMu    sync.Mutex
@@ -38,8 +35,6 @@ type Client struct {
 	servers        []string
 	measurements   map[string]*serverMeasurement
 	registrations  map[string]RegisterRequest
-	websockets     map[*WSClient]struct{}
-	failures       chan struct{}
 	lastSelection  time.Time
 	lastSwitch     time.Time
 	baseURL        string
@@ -56,29 +51,29 @@ func NewClient(baseURL string) *Client {
 	if canonical, err := canonicalServer(baseURL); err == nil {
 		baseURL = canonical
 	}
-	return &Client{
-		servers: []string{baseURL}, measurements: map[string]*serverMeasurement{baseURL: {}}, registrations: map[string]RegisterRequest{}, websockets: map[*WSClient]struct{}{}, failures: make(chan struct{}, 1),
-		baseURL: baseURL,
-		httpClient: &http.Client{
-			Timeout:       10 * time.Second,
-			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
-		},
+	c := &Client{
+		servers:       []string{baseURL},
+		measurements:  map[string]*serverMeasurement{baseURL: {}},
+		registrations: map[string]RegisterRequest{},
+		baseURL:       baseURL,
 	}
+	// A client cannot dial before the RNS network has been initialized.
+	c.UseRNS(nil)
+	return c
 }
 
 type Peer struct {
 	// CustomName is private UI metadata and must never enter directory/wire JSON.
-	CustomName      string    `json:"-"`
-	SignalConnected bool      `json:"signal_connected,omitempty"`
-	ID              string    `json:"id"`
-	IDS             []string  `json:"IDS"`
-	Login           string    `json:"login"`
-	EncryptionKey   string    `json:"encryption_key,omitempty"`
-	SignatureKey    string    `json:"signature_key,omitempty"`
-	LastSeen        time.Time `json:"last_seen"`
-	TTLSeconds      int       `json:"ttl_seconds"`
-	PeerFlag        PeerFlag  `json:"peer_flag,omitempty"`
-	IsFake          bool      `json:"is_fake,omitempty"`
+	CustomName    string    `json:"-"`
+	ID            string    `json:"id"`
+	IDS           []string  `json:"IDS"`
+	Login         string    `json:"login"`
+	EncryptionKey string    `json:"encryption_key,omitempty"`
+	SignatureKey  string    `json:"signature_key,omitempty"`
+	LastSeen      time.Time `json:"last_seen"`
+	TTLSeconds    int       `json:"ttl_seconds"`
+	PeerFlag      PeerFlag  `json:"peer_flag,omitempty"`
+	IsFake        bool      `json:"is_fake,omitempty"`
 }
 
 func (p Peer) Key() string {
@@ -113,12 +108,6 @@ type RegisterRequest struct {
 	TTLSeconds    int      `json:"ttl_seconds,omitempty"`
 	PeerFlag      PeerFlag `json:"peer_flag,omitempty"`
 	Fake          *bool    `json:"fake,omitempty"`
-}
-
-type RefreshRequest struct {
-	ID           string `json:"id"`
-	Login        string `json:"login"`
-	SignatureKey string `json:"signature_key,omitempty"`
 }
 
 type RegisterChunkRequest struct {
@@ -211,51 +200,6 @@ type ConfirmChunkResult struct {
 	Peer          Peer   `json:"peer"`
 }
 
-func (c *Client) SendSignal(ctx context.Context, peerID string, sig Signal) error {
-	body, err := json.Marshal(sig)
-	if err != nil {
-		return fmt.Errorf("marshal: %w", err)
-	}
-	url := fmt.Sprintf("/api/v1/peers/%s/signals", peerID)
-	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(body))
-	if err != nil {
-		return fmt.Errorf("request: %w", err)
-	}
-	httpReq.Header.Set("Content-Type", "application/json")
-	resp, err := c.do(httpReq)
-	if err != nil {
-		return fmt.Errorf("do: %w", err)
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusNoContent {
-		b, _ := io.ReadAll(resp.Body)
-		return fmt.Errorf("send signal failed (status %d): %s", resp.StatusCode, string(b))
-	}
-	return nil
-}
-
-func (c *Client) PollSignals(ctx context.Context, peerID string) ([]Signal, error) {
-	url := fmt.Sprintf("/api/v1/peers/%s/signals", peerID)
-	httpReq, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
-	if err != nil {
-		return nil, fmt.Errorf("request: %w", err)
-	}
-	resp, err := c.do(httpReq)
-	if err != nil {
-		return nil, fmt.Errorf("do: %w", err)
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		b, _ := io.ReadAll(resp.Body)
-		return nil, fmt.Errorf("poll signals failed (status %d): %s", resp.StatusCode, string(b))
-	}
-	var sigs []Signal
-	if err := json.NewDecoder(resp.Body).Decode(&sigs); err != nil {
-		return nil, fmt.Errorf("decode: %w", err)
-	}
-	return sigs, nil
-}
-
 func (c *Client) Register(ctx context.Context, req *RegisterRequest) error {
 	body, err := json.Marshal(req)
 	if err != nil {
@@ -276,31 +220,6 @@ func (c *Client) Register(ctx context.Context, req *RegisterRequest) error {
 		return fmt.Errorf("register failed (status %d): %s", resp.StatusCode, string(b))
 	}
 	c.rememberRegistration(req)
-	return nil
-}
-
-func (c *Client) Refresh(ctx context.Context, req *RefreshRequest) error {
-	body, err := json.Marshal(req)
-	if err != nil {
-		return fmt.Errorf("marshal: %w", err)
-	}
-	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPut, "/api/v1/peers", bytes.NewReader(body))
-	if err != nil {
-		return fmt.Errorf("request: %w", err)
-	}
-	httpReq.Header.Set("Content-Type", "application/json")
-	resp, err := c.do(httpReq)
-	if err != nil {
-		return fmt.Errorf("do: %w", err)
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusCreated {
-		b, _ := io.ReadAll(resp.Body)
-		if resp.StatusCode == http.StatusNotFound {
-			return fmt.Errorf("refresh failed (status %d): %w: %s", resp.StatusCode, ErrPeerNotFound, string(b))
-		}
-		return fmt.Errorf("refresh failed (status %d): %s", resp.StatusCode, string(b))
-	}
 	return nil
 }
 
@@ -430,7 +349,7 @@ func (c *Client) Delete(ctx context.Context, id string) error {
 		return fmt.Errorf("do: %w", err)
 	}
 	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusNoContent {
+	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusNoContent && resp.StatusCode != http.StatusNotFound {
 		b, _ := io.ReadAll(resp.Body)
 		return fmt.Errorf("delete failed (status %d): %s", resp.StatusCode, string(b))
 	}
@@ -441,9 +360,24 @@ func (c *Client) Delete(ctx context.Context, id string) error {
 }
 
 func (c *Client) RegisterChunks(ctx context.Context, fileID string, req RegisterChunkBatchRequest) error {
+	// Each page is an ordinary signed batch, also understood by older nodes.
+	// Bound work per RPC, then check the encoded size for long user keys.
+	for len(req.Chunks) > 1024 {
+		if err := c.RegisterChunks(ctx, fileID, RegisterChunkBatchRequest{Chunks: req.Chunks[:1024]}); err != nil {
+			return err
+		}
+		req.Chunks = req.Chunks[1024:]
+	}
 	body, err := json.Marshal(req)
 	if err != nil {
 		return fmt.Errorf("marshal: %w", err)
+	}
+	if len(body) > rnsnet.MaxPayload/2 && len(req.Chunks) > 1 {
+		mid := len(req.Chunks) / 2
+		if err := c.RegisterChunks(ctx, fileID, RegisterChunkBatchRequest{Chunks: req.Chunks[:mid]}); err != nil {
+			return err
+		}
+		return c.RegisterChunks(ctx, fileID, RegisterChunkBatchRequest{Chunks: req.Chunks[mid:]})
 	}
 	url := fmt.Sprintf("/api/v1/files/%s/chunks", fileID)
 	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(body))
@@ -510,47 +444,58 @@ func (c *Client) ReportChunk(ctx context.Context, sourcePeerID string, req Chunk
 }
 
 func (c *Client) GetChunksByRecipient(ctx context.Context, recipientID string, dateFrom int64) ([]ChunkRecord, error) {
-	endpoint := fmt.Sprintf("/api/v1/recipient/chunks?date_from=%d&recipient_id=%s", dateFrom, url.QueryEscape(recipientID))
-	httpReq, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
-	if err != nil {
-		return nil, fmt.Errorf("request: %w", err)
-	}
-	resp, err := c.do(httpReq)
-	if err != nil {
-		return nil, fmt.Errorf("do: %w", err)
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		b, _ := io.ReadAll(resp.Body)
-		return nil, fmt.Errorf("get chunks failed (status %d): %s", resp.StatusCode, string(b))
-	}
-	var records []ChunkRecord
-	if err := json.NewDecoder(resp.Body).Decode(&records); err != nil {
-		return nil, fmt.Errorf("decode: %w", err)
-	}
-	return records, nil
+	endpoint := fmt.Sprintf("/api/v1/recipient/chunks?date_from=%d&recipient_id=%s&offset=", dateFrom, url.QueryEscape(recipientID))
+	return c.getChunks(ctx, endpoint)
 }
 
 func (c *Client) GetChunksByFileID(ctx context.Context, fileID string) ([]ChunkRecord, error) {
-	url := fmt.Sprintf("/api/v1/files/%s/chunks", fileID)
-	httpReq, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	return c.getChunks(ctx, "/api/v1/files/"+url.PathEscape(fileID)+"/chunks?offset=")
+}
+
+// Servers without paging ignore offset and return the entire array once.
+// Never advance an inbox cursor using a partial or mixed manifest.
+func (c *Client) getChunks(ctx context.Context, endpoint string) ([]ChunkRecord, error) {
+	var records []ChunkRecord
+	var version string
+	for {
+		page, header, err := c.getChunkPage(ctx, endpoint+strconv.Itoa(len(records)))
+		if err != nil {
+			return nil, err
+		}
+		if len(records) > 0 && version != header.Get("ETag") {
+			return nil, fmt.Errorf("chunk list changed during paging")
+		}
+		version = header.Get("ETag")
+		records = append(records, page...)
+		next := header.Get("X-Muninn-Next-Offset")
+		if next == "" {
+			return records, nil
+		}
+		if version == "" || len(page) == 0 || next != strconv.Itoa(len(records)) {
+			return nil, fmt.Errorf("invalid chunk list continuation")
+		}
+	}
+}
+
+func (c *Client) getChunkPage(ctx context.Context, endpoint string) ([]ChunkRecord, http.Header, error) {
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 	if err != nil {
-		return nil, fmt.Errorf("request: %w", err)
+		return nil, nil, fmt.Errorf("request: %w", err)
 	}
 	resp, err := c.do(httpReq)
 	if err != nil {
-		return nil, fmt.Errorf("do: %w", err)
+		return nil, nil, fmt.Errorf("do: %w", err)
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
 		b, _ := io.ReadAll(resp.Body)
-		return nil, fmt.Errorf("get chunks by fileID failed (status %d): %s", resp.StatusCode, string(b))
+		return nil, nil, fmt.Errorf("get chunks failed (status %d): %s", resp.StatusCode, string(b))
 	}
 	var records []ChunkRecord
 	if err := json.NewDecoder(resp.Body).Decode(&records); err != nil {
-		return nil, fmt.Errorf("decode: %w", err)
+		return nil, nil, fmt.Errorf("decode: %w", err)
 	}
-	return records, nil
+	return records, resp.Header, nil
 }
 
 func (c *Client) DeleteChunksByRecipient(ctx context.Context, recipientID string, fileID string) error {

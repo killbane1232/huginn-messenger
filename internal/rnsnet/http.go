@@ -11,8 +11,7 @@ import (
 	"strings"
 )
 
-// The old handler contract is retained in-process; no HTTP socket, DNS request,
-// WebSocket or signaling connection is made by this transport.
+// The RNS adapter uses HTTP types to represent RPC calls entirely in process.
 type authenticatedPeerKey struct{}
 
 func AuthenticatedPeer(r *http.Request) string {
@@ -20,7 +19,11 @@ func AuthenticatedPeer(r *http.Request) string {
 	return peer
 }
 
-type HTTPTransport struct{ Network *Network }
+type Caller interface {
+	Call(context.Context, string, string, []byte) ([]byte, error)
+}
+
+type HTTPTransport struct{ Network Caller }
 type apiRequest struct {
 	Method string
 	URI    string
@@ -39,6 +42,9 @@ func (t HTTPTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	address, err := ParseAddress(req.URL.Host)
 	if err != nil {
 		return nil, err
+	}
+	if t.Network == nil {
+		return nil, fmt.Errorf("RNS network is not running")
 	}
 	var body []byte
 	if req.Body != nil {
@@ -71,7 +77,11 @@ func (t HTTPTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 
 // authorize binds mutating operations to the authenticated RNS caller.
 func (n *Network) ServeHTTP(handler http.Handler, authorize func(string, *http.Request, []byte) error) error {
-	return n.Handle("/muninn/v1", func(peer string, raw []byte) ([]byte, error) {
+	return n.Handle("/muninn/v1", APIHandler(n.ctx, handler, authorize))
+}
+
+func APIHandler(ctx context.Context, handler http.Handler, authorize func(string, *http.Request, []byte) error) Handler {
+	return func(peer string, raw []byte) ([]byte, error) {
 		var request apiRequest
 		if err := json.Unmarshal(raw, &request); err != nil {
 			return nil, err
@@ -79,16 +89,13 @@ func (n *Network) ServeHTTP(handler http.Handler, authorize func(string, *http.R
 		if !strings.HasPrefix(request.URI, "/") || strings.HasPrefix(request.URI, "//") || len(request.URI) > 8192 {
 			return nil, fmt.Errorf("invalid API URI")
 		}
-		req, err := http.NewRequestWithContext(n.ctx, request.Method, "http://rns.local"+request.URI, bytes.NewReader(request.Body))
+		req, err := http.NewRequestWithContext(ctx, request.Method, "http://rns.local"+request.URI, bytes.NewReader(request.Body))
 		if err != nil {
 			return nil, err
 		}
 		req.Header.Set("Content-Type", "application/json")
 		req.RemoteAddr = peer
 		req = req.WithContext(context.WithValue(req.Context(), authenticatedPeerKey{}, peer))
-		if strings.Contains(req.URL.Path, "/signals") || req.URL.Path == "/api/v1/ws" || strings.HasPrefix(req.URL.Path, "/api/v1/mesh/") {
-			return nil, fmt.Errorf("signaling and HTTP mesh are disabled over RNS")
-		}
 		if authorize != nil {
 			if err = authorize(peer, req, request.Body); err != nil {
 				return nil, err
@@ -97,5 +104,5 @@ func (n *Network) ServeHTTP(handler http.Handler, authorize func(string, *http.R
 		recorder := httptest.NewRecorder()
 		handler.ServeHTTP(recorder, req)
 		return json.Marshal(apiResponse{Status: recorder.Code, Header: recorder.Header(), Body: recorder.Body.Bytes()})
-	})
+	}
 }

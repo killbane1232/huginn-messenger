@@ -2,7 +2,6 @@ package messenger
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"log"
 	"slices"
@@ -14,20 +13,8 @@ import (
 	//"runtime/debug"
 )
 
-func (m *Messenger) peerRefreshLoop() {
-	ticker := time.NewTicker(15 * time.Second)
-	defer ticker.Stop()
-	for {
-		select {
-		case <-ticker.C:
-			m.checkPendingMessages()
-		case <-m.ctx.Done():
-			return
-		}
-	}
-}
-
 func (m *Messenger) SearchPeers(query string) []muninn.Peer {
+	account := m.account()
 	// Searching must never enumerate the directory or import remote contacts.
 	// Unknown recipients are resolved separately by their exact shared key.
 	q := strings.ToLower(strings.TrimSpace(query))
@@ -41,7 +28,7 @@ func (m *Messenger) SearchPeers(query string) []muninn.Peer {
 		local = append(local, s.ToMuninnPeer())
 	}
 	for _, p := range m.withPeerNames(local) {
-		if p.Key() != m.Key && (strings.Contains(strings.ToLower(p.Key()), q) || strings.Contains(strings.ToLower(p.CustomName), q)) {
+		if p.Key() != account.Key && (strings.Contains(strings.ToLower(p.Key()), q) || strings.Contains(strings.ToLower(p.CustomName), q)) {
 			result = append(result, p)
 		}
 	}
@@ -112,10 +99,11 @@ func (m *Messenger) publishPeers() {
 }
 
 func (m *Messenger) GetPeers() []muninn.Peer {
+	account := m.account()
 	m.mu.RLock()
 	result := make([]muninn.Peer, 0, len(m.peers))
 	for _, p := range m.peers {
-		if p.Key() != m.Key {
+		if p.Key() != account.Key {
 			result = append(result, p)
 		}
 	}
@@ -124,7 +112,7 @@ func (m *Messenger) GetPeers() []muninn.Peer {
 }
 
 func (m *Messenger) IsPeerConnected(peerID string) bool {
-	return m.rtcManager.IsConnected(peerID)
+	return m.transport.IsConnected(peerID)
 }
 
 func (m *Messenger) getConnectedPeers() []muninn.Peer {
@@ -262,52 +250,11 @@ func (m *Messenger) refreshPeerByKey(ctx context.Context, key string) *muninn.Pe
 }
 
 func (m *Messenger) ConnectPeer(toPeerID string) error {
-	if m.rnsNetwork != nil {
-		return m.rtcManager.ConnectRNS(m.ctx, toPeerID)
-	}
-	if m.rtcManager.HasConnection(toPeerID) {
-		return nil
-	}
-	m.mu.Lock()
-	if _, ok := m.peersConnecting[toPeerID]; ok {
-		m.mu.Unlock()
-		return nil
-	}
-	m.peersConnecting[toPeerID] = struct{}{}
-	m.mu.Unlock()
-
-	defer func() {
-		m.mu.Lock()
-		delete(m.peersConnecting, toPeerID)
-		m.mu.Unlock()
-	}()
-
-	offer, err := m.rtcManager.CreateOffer(toPeerID)
-	if err != nil {
-		return fmt.Errorf("create offer: %w", err)
-	}
-	offerData, _ := json.Marshal(offer)
-
-	// The reconnect loop owns connection attempts and server selection. While
-	// signaling reconnects, the offer can use HTTP on the same selected server.
-	if m.wsClient != nil && m.wsClient.IsConnected() {
-		if err := m.wsClient.ConnectToPeer(m.ctx, toPeerID, string(offerData)); err == nil {
-			log.Printf("webrtc offer sent to %s via rtc relay", toPeerID)
-			return nil
-		}
-		log.Printf("rtc connect peer failed, fallback to http: %v", err)
-	}
-
-	sig := muninn.Signal{From: m.ID, Type: "offer", Data: string(offerData)}
-	if err := m.muninnClient.SendSignal(m.ctx, toPeerID, sig); err != nil {
-		return fmt.Errorf("send signal: %w", err)
-	}
-	log.Printf("webrtc offer sent to %s via http signal", toPeerID)
-	return nil
+	return m.transport.Connect(m.ctx, toPeerID)
 }
 
 func (m *Messenger) DisconnectPeer(toPeerID string) {
-	m.rtcManager.Close(toPeerID)
+	m.transport.Close(toPeerID)
 	log.Printf("disconnected peer %s", toPeerID)
 }
 
@@ -353,6 +300,7 @@ func (m *Messenger) SetPeerName(key, name string) error {
 }
 
 func (m *Messenger) withPeerNames(peers []muninn.Peer) []muninn.Peer {
+	account := m.account()
 	names, err := m.store.GetPeerNames()
 	if err != nil {
 		return peers
@@ -368,7 +316,7 @@ func (m *Messenger) withPeerNames(peers []muninn.Peer) []muninn.Peer {
 	// A shared link can be renamed while offline, before delivery keys exist.
 	// Do not insert this placeholder into the delivery cache or stored_peers.
 	for _, name := range names {
-		if byKey[name.PeerKey] == "" || name.PeerKey == m.Key {
+		if byKey[name.PeerKey] == "" || name.PeerKey == account.Key {
 			continue
 		}
 		login, signature, _ := strings.Cut(name.PeerKey, ":")

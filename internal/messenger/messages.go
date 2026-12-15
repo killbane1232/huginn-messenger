@@ -17,10 +17,10 @@ import (
 
 const peerConnectTimeout = 5 * time.Second
 
-func (m *Messenger) processRTCMessages() {
+func (m *Messenger) processPeerMessages() {
 	for {
 		select {
-		case msg := <-m.rtcMsgChan:
+		case msg := <-m.peerMessages:
 			displayText := m.checkInviteText(msg.Text)
 			receivedAt := msg.Timestamp.UTC()
 			if msg.Timestamp.IsZero() {
@@ -137,8 +137,9 @@ func (m *Messenger) waitForPeerConnection(peerID string, timeout time.Duration) 
 }
 
 func (m *Messenger) checkPendingMessages() {
-	log.Printf("check pending messages for %s", m.Key)
-	m.checkRecipientMessages(m.Key)
+	account := m.account()
+	log.Printf("check pending messages for %s", account.Key)
+	m.checkRecipientMessages(account.Key)
 
 	groups, err := m.store.GetGroupChats()
 	if err != nil {
@@ -218,6 +219,7 @@ func (m *Messenger) releaseProcessMsg(msgID string) {
 }
 
 func (m *Messenger) collectAndProcessMessage(msgID string, records []muninn.ChunkRecord) (tracked bool) {
+	account := m.account()
 	if len(records) == 0 {
 		return false
 	}
@@ -311,10 +313,10 @@ func (m *Messenger) collectAndProcessMessage(msgID string, records []muninn.Chun
 		return
 	}
 
-	encPrivate := m.encPrivate
-	encPublic := m.encPublic
+	encPrivate := account.encPrivate
+	encPublic := account.encPublic
 	recipientID := records[0].RecipientID
-	if recipientID != "" && recipientID != m.Key {
+	if recipientID != "" && recipientID != account.Key {
 		uid := strings.SplitN(recipientID, ":", 2)[0]
 		if gc, err := m.store.GetGroupChat(uid); err == nil {
 			if priv, err := crypto.DecodeKey(gc.EncPrivate); err == nil {
@@ -344,7 +346,7 @@ func (m *Messenger) collectAndProcessMessage(msgID string, records []muninn.Chun
 	payload.Files = withoutLocalFilePaths(payload.Files)
 
 	chatID := senderPeer.Key()
-	if recipientID != "" && recipientID != m.Key {
+	if recipientID != "" && recipientID != account.Key {
 		groupUID := strings.SplitN(recipientID, ":", 2)[0]
 		if _, err := m.store.GetGroupChat(groupUID); err == nil {
 			chatID = groupUID
@@ -416,6 +418,7 @@ func withoutLocalFilePaths(files []FileMeta) []FileMeta {
 }
 
 func (m *Messenger) MarkMessageRead(msgID string) error {
+	account := m.account()
 	if data, err := m.store.GetMessage(msgID); err == nil {
 		var msg ChatMessage
 		if json.Unmarshal(data, &msg) == nil && msg.ChatID == SavedMessagesChatID {
@@ -423,9 +426,9 @@ func (m *Messenger) MarkMessageRead(msgID string) error {
 		}
 	}
 	payload := fmt.Sprintf("muninn/read/v1\n%s", msgID)
-	sig := crypto.Sign(m.signPrivate, []byte(payload))
+	sig := crypto.Sign(account.signPrivate, []byte(payload))
 	req := muninn.ReadChunkRequest{
-		RecipientID: m.Key,
+		RecipientID: account.Key,
 		FileID:      msgID,
 		Signature:   base64.StdEncoding.EncodeToString(sig),
 	}

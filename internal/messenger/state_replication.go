@@ -13,8 +13,8 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/killbane1232/huginn-messenger/internal/crypto"
+	"github.com/killbane1232/huginn-messenger/internal/protocol"
 	"github.com/killbane1232/huginn-messenger/internal/store"
-	"github.com/killbane1232/huginn-messenger/internal/webrtc"
 )
 
 const (
@@ -53,12 +53,13 @@ func (m *Messenger) stateSyncLoop() {
 }
 
 func (m *Messenger) refreshReplicaConnections() {
-	if m.Username == "" || len(m.signPublic) == 0 {
+	account := m.account()
+	if account.Username == "" || len(account.signPublic) == 0 {
 		return
 	}
 
-	signature := crypto.EncodeKey(m.signPublic)
-	peers, err := m.muninnClient.GetAllByKey(m.ctx, m.Username, signature)
+	signature := crypto.EncodeKey(account.signPublic)
+	peers, err := m.muninnClient.GetAllByKey(m.ctx, account.Username, signature)
 	if err != nil {
 		if m.ctx.Err() == nil {
 			log.Printf("state sync: discover equivalent peers: %v", err)
@@ -69,7 +70,7 @@ func (m *Messenger) refreshReplicaConnections() {
 	now := time.Now()
 	seen := make(map[string]struct{}, len(peers))
 	for _, peer := range peers {
-		if peer.ID == "" || peer.ID == m.ID || peer.IsFake || peer.Key() != m.Key {
+		if peer.ID == "" || peer.ID == m.ID || peer.IsFake || peer.Key() != account.Key {
 			continue
 		}
 		if peer.TTLSeconds <= 0 || !peer.LastSeen.Add(time.Duration(peer.TTLSeconds)*time.Second).After(now) {
@@ -95,6 +96,7 @@ func (m *Messenger) refreshReplicaConnections() {
 }
 
 func (m *Messenger) isAuthorizedReplicaPeer(peerID string) bool {
+	account := m.account()
 	if peerID == "" || peerID == m.ID {
 		return false
 	}
@@ -109,7 +111,7 @@ func (m *Messenger) isAuthorizedReplicaPeer(peerID string) bool {
 	if err != nil || peer == nil {
 		return false
 	}
-	if peer.ID != peerID || peer.IsFake || peer.Key() != m.Key || peer.TTLSeconds <= 0 {
+	if peer.ID != peerID || peer.IsFake || peer.Key() != account.Key || peer.TTLSeconds <= 0 {
 		return false
 	}
 	if !peer.LastSeen.Add(time.Duration(peer.TTLSeconds) * time.Second).After(time.Now()) {
@@ -135,7 +137,7 @@ func (m *Messenger) handlePeerConnected(peerID string) {
 	m.stateSyncRequested[peerID] = true
 	m.stateSyncMu.Unlock()
 
-	if err := m.rtcManager.SendStateSyncRequest(peerID, webrtc.StateSyncRequest{}); err != nil {
+	if err := m.transport.SendStateSyncRequest(peerID, protocol.StateSyncRequest{}); err != nil {
 		m.stateSyncMu.Lock()
 		delete(m.stateSyncRequested, peerID)
 		m.stateSyncMu.Unlock()
@@ -154,14 +156,14 @@ func (m *Messenger) handlePeerDisconnected(peerID string) {
 	m.stateSyncMu.Unlock()
 }
 
-func (m *Messenger) handleStateSyncRequest(peerID string, _ webrtc.StateSyncRequest) {
+func (m *Messenger) handleStateSyncRequest(peerID string, _ protocol.StateSyncRequest) {
 	if !m.isAuthorizedReplicaPeer(peerID) {
 		log.Printf("state sync: rejected request from non-equivalent peer %s", peerID)
 		return
 	}
 	if err := m.sendStateSync(peerID); err != nil {
 		log.Printf("state sync: send messages to %s: %v", peerID, err)
-		_ = m.rtcManager.SendStateSyncManifest(peerID, webrtc.StateSyncManifest{Error: "build or send state sync"})
+		_ = m.transport.SendStateSyncManifest(peerID, protocol.StateSyncManifest{Error: "build or send state sync"})
 	}
 }
 
@@ -208,7 +210,7 @@ func (m *Messenger) sendStateSync(peerID string) error {
 		m.stateSyncMu.Unlock()
 	}()
 
-	if err := m.rtcManager.SendStateSyncManifest(peerID, webrtc.StateSyncManifest{
+	if err := m.transport.SendStateSyncManifest(peerID, protocol.StateSyncManifest{
 		TransferID: transferID,
 		Checkpoint: delta.Checkpoint,
 		ChunkCount: chunkCount,
@@ -217,12 +219,9 @@ func (m *Messenger) sendStateSync(peerID string) error {
 		return err
 	}
 	for index := 0; index < chunkCount; index++ {
-		if err := m.waitForReloginSendCapacity(peerID); err != nil {
-			return err
-		}
 		start := index * reloginChunkSize
 		end := min(start+reloginChunkSize, len(compressed))
-		if err := m.rtcManager.SendStateSyncChunk(peerID, webrtc.StateSyncChunk{
+		if err := m.transport.SendStateSyncChunk(peerID, protocol.StateSyncChunk{
 			TransferID: transferID,
 			Index:      index,
 			Data:       compressed[start:end],
@@ -294,7 +293,7 @@ func decodeStateSyncDelta(compressed []byte) (store.MessageReplicationDelta, err
 	return delta, nil
 }
 
-func (m *Messenger) handleStateSyncManifest(peerID string, manifest webrtc.StateSyncManifest) {
+func (m *Messenger) handleStateSyncManifest(peerID string, manifest protocol.StateSyncManifest) {
 	m.stateSyncMu.Lock()
 	requested := m.stateSyncRequested[peerID]
 	if !requested {
@@ -325,7 +324,7 @@ func (m *Messenger) handleStateSyncManifest(peerID string, manifest webrtc.State
 	m.stateSyncMu.Unlock()
 }
 
-func (m *Messenger) handleStateSyncChunk(peerID string, chunk webrtc.StateSyncChunk) {
+func (m *Messenger) handleStateSyncChunk(peerID string, chunk protocol.StateSyncChunk) {
 	m.stateSyncMu.Lock()
 	transfer := m.stateSyncIncoming[peerID]
 	if transfer == nil || transfer.transferID != chunk.TransferID || transfer.processing {
@@ -336,7 +335,7 @@ func (m *Messenger) handleStateSyncChunk(peerID string, chunk webrtc.StateSyncCh
 		delete(m.stateSyncRequested, peerID)
 		delete(m.stateSyncIncoming, peerID)
 		m.stateSyncMu.Unlock()
-		_ = m.rtcManager.SendStateSyncAck(peerID, webrtc.StateSyncAck{
+		_ = m.transport.SendStateSyncAck(peerID, protocol.StateSyncAck{
 			TransferID: chunk.TransferID,
 			Checkpoint: transfer.checkpoint,
 			Error:      "invalid state sync chunk",
@@ -360,6 +359,7 @@ func (m *Messenger) handleStateSyncChunk(peerID string, chunk webrtc.StateSyncCh
 }
 
 func (m *Messenger) finishStateSyncImport(peerID string, transfer *stateSyncIncomingTransfer) {
+	account := m.account()
 	total := 0
 	for _, chunk := range transfer.chunks {
 		total += len(chunk)
@@ -391,7 +391,7 @@ func (m *Messenger) finishStateSyncImport(peerID string, transfer *stateSyncInco
 		m.publishPeers()
 	}
 	if len(inserted) > 0 {
-		m.queueFileDownloads(inserted, peerID, m.Username)
+		m.queueFileDownloads(inserted, peerID, account.Username)
 		// Refresh edited rows and Saved Messages without replaying old incoming
 		// messages as unread arrivals. Imports never enter the notification inbox.
 		for _, record := range inserted {
@@ -406,7 +406,7 @@ func (m *Messenger) finishStateSyncImport(peerID string, transfer *stateSyncInco
 	}
 
 	m.clearIncomingStateSync(peerID, transfer)
-	if err := m.rtcManager.SendStateSyncAck(peerID, webrtc.StateSyncAck{
+	if err := m.transport.SendStateSyncAck(peerID, protocol.StateSyncAck{
 		TransferID: transfer.transferID,
 		Checkpoint: transfer.checkpoint,
 	}); err != nil {
@@ -419,7 +419,7 @@ func (m *Messenger) finishStateSyncImport(peerID string, transfer *stateSyncInco
 func (m *Messenger) failStateSyncImport(peerID string, transfer *stateSyncIncomingTransfer, syncErr error) {
 	m.clearIncomingStateSync(peerID, transfer)
 	log.Printf("state sync: import from %s: %v", peerID, syncErr)
-	_ = m.rtcManager.SendStateSyncAck(peerID, webrtc.StateSyncAck{
+	_ = m.transport.SendStateSyncAck(peerID, protocol.StateSyncAck{
 		TransferID: transfer.transferID,
 		Checkpoint: transfer.checkpoint,
 		Error:      syncErr.Error(),
@@ -435,7 +435,7 @@ func (m *Messenger) clearIncomingStateSync(peerID string, transfer *stateSyncInc
 	m.stateSyncMu.Unlock()
 }
 
-func (m *Messenger) handleStateSyncAck(peerID string, ack webrtc.StateSyncAck) {
+func (m *Messenger) handleStateSyncAck(peerID string, ack protocol.StateSyncAck) {
 	m.stateSyncMu.Lock()
 	transfer := m.stateSyncOutgoing[peerID]
 	if transfer == nil || transfer.transferID != ack.TransferID || transfer.checkpoint != ack.Checkpoint {

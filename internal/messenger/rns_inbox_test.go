@@ -7,7 +7,6 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"net/http"
-	"net/http/httptest"
 	"path/filepath"
 	"strconv"
 	"sync/atomic"
@@ -15,6 +14,7 @@ import (
 	"time"
 
 	"github.com/killbane1232/huginn-messenger/internal/muninn"
+	"github.com/killbane1232/huginn-messenger/internal/rnstest"
 	"github.com/killbane1232/huginn-messenger/internal/store"
 )
 
@@ -27,7 +27,7 @@ func TestRNSInboxIdleTrafficAndLostPush(t *testing.T) {
 	var legacy atomic.Bool
 	var heartbeats atomic.Int32
 	changed.Store(true)
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	server := rnstest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/api/v1/inbox/watch":
 			version := watches.Add(1)
@@ -57,7 +57,7 @@ func TestRNSInboxIdleTrafficAndLostPush(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer st.Close()
-	m := &Messenger{ID: "endpoint", Key: key, Username: "alice", signPublic: public, signPrivate: private, store: st, ctx: context.Background(), muninnClient: muninn.NewClient(server.URL), registeredMap: map[string]bool{key: true}}
+	m := &Messenger{ID: "endpoint", Key: key, Username: "alice", signPublic: public, signPrivate: private, store: st, ctx: context.Background(), muninnClient: testClient(server.URL), registeredMap: map[string]bool{key: true}}
 	var cursor, recipients string
 	var unsupported, sweep time.Time
 	check := func() {

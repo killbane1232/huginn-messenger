@@ -117,8 +117,8 @@ func TestOrdinaryReplyDeliveryAndEdit(t *testing.T) {
 }
 
 func TestReplySurvivesFailedSendAndRetry(t *testing.T) {
-	sender := newDeliveryTestMessenger(t, "http://127.0.0.1:1")
-	receiver := newDeliveryTestMessenger(t, "http://127.0.0.1:1")
+	sender := newDeliveryTestMessenger(t, "rns://00000000000000000000000000000000")
+	receiver := newDeliveryTestMessenger(t, "rns://00000000000000000000000000000000")
 	sender.async = newAsyncPool(sender.ctx, 0, 1)
 	msg, err := sender.SendMessageWithOptions(receiver.Key, "reply", nil, 3600, MessageOptions{ReplyParameters: &ReplyParameters{MessageID: "original"}})
 	if err != nil || msg.SendError == "" {

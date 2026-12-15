@@ -5,11 +5,9 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
-	"net"
 	"net/http"
 	"net/url"
 	"sort"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -18,17 +16,15 @@ import (
 )
 
 const (
-	probeTimeout     = time.Second
 	minimumResidence = time.Minute
 	maxServers       = 17
 )
 
 type serverMeasurement struct {
-	latency               time.Duration
-	healthy               bool
-	failures              int
-	blockedUntil          time.Time
-	websocketBlockedUntil time.Time
+	latency      time.Duration
+	healthy      bool
+	failures     int
+	blockedUntil time.Time
 }
 
 type responseLease struct {
@@ -48,7 +44,7 @@ func (b *responseLease) Read(p []byte) (int, error) {
 func (b *responseLease) Close() error { err := b.ReadCloser.Close(); b.once.Do(b.release); return err }
 
 // do holds the endpoint lease until the response is consumed and closed. A
-// switch drains all HTTP/WS operations before publishing another active server.
+// switch drains all ongoing RPCs before publishing another active server.
 // Requests are never replayed automatically on a second server.
 func (c *Client) do(req *http.Request) (*http.Response, error) {
 	c.endpointMu.RLock()
@@ -76,38 +72,15 @@ func (c *Client) do(req *http.Request) (*http.Response, error) {
 }
 
 func canonicalServer(raw string) (string, error) {
-	if strings.HasPrefix(strings.TrimSpace(raw), "rns://") {
-		address, err := rnsnet.ParseAddress(raw)
-		if err != nil {
-			return "", err
-		}
-		return "rns://" + address, nil
+	raw = strings.TrimSpace(raw)
+	if !strings.HasPrefix(raw, "rns://") {
+		return "", fmt.Errorf("Muninn requires an rns:// destination")
 	}
-
-	u, err := url.Parse(strings.TrimSpace(raw))
-	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" || u.User != nil || u.RawQuery != "" || u.ForceQuery || strings.Contains(raw, "#") || (u.Path != "" && u.Path != "/") {
-		return "", fmt.Errorf("invalid Muninn origin")
+	address, err := rnsnet.ParseAddress(raw)
+	if err != nil {
+		return "", err
 	}
-	u.Path = ""
-	host := strings.ToLower(strings.TrimSuffix(u.Hostname(), "."))
-	port := u.Port()
-	if port != "" {
-		n, err := strconv.Atoi(port)
-		if err != nil || n < 1 || n > 65535 {
-			return "", fmt.Errorf("invalid Muninn port")
-		}
-	}
-	if u.Scheme == "http" && port == "80" || u.Scheme == "https" && port == "443" {
-		port = ""
-	}
-	if port != "" {
-		u.Host = net.JoinHostPort(host, port)
-	} else if strings.Contains(host, ":") {
-		u.Host = "[" + host + "]"
-	} else {
-		u.Host = host
-	}
-	return u.String(), nil
+	return "rns://" + address, nil
 }
 
 // NormalizeServers validates the complete configured list before any network
@@ -184,14 +157,7 @@ func (c *Client) observe(endpoint string, ctx context.Context, failed bool) {
 		measurement.failures = 0
 	}
 	c.selectionMu.Unlock()
-	if failed {
-		select {
-		case c.failures <- struct{}{}:
-		default:
-		}
-	}
 }
-func (c *Client) FailureEvents() <-chan struct{} { return c.failures }
 func (c *Client) NeedsSelection() bool {
 	current := c.BaseURL()
 	c.selectionMu.Lock()
@@ -200,35 +166,13 @@ func (c *Client) NeedsSelection() bool {
 	return m != nil && m.failures >= 2
 }
 
-// An HTTP health response must not hide a failed WebSocket handshake. Keep
-// this separate from API failures, which successful HTTP traffic can reset.
-func (c *Client) observeWebSocket(endpoint string, ctx context.Context, failed bool) {
-	if ctx.Err() != nil {
-		return
-	}
-	c.selectionMu.Lock()
-	defer c.selectionMu.Unlock()
-	m := c.measurements[endpoint]
-	if m == nil {
-		m = &serverMeasurement{}
-		c.measurements[endpoint] = m
-	}
-	if failed {
-		m.websocketBlockedUntil = time.Now().Add(time.Minute)
-	} else {
-		m.websocketBlockedUntil = time.Time{}
-	}
-}
-
 // SelectFastest probes health only. Business requests always use one active
 // endpoint; slower healthy alternatives are retained for a later failover.
 func (c *Client) SelectFastest(ctx context.Context) (bool, error) {
 	return c.selectFastest(ctx, false)
 }
 
-// SelectAfterDisconnect checks candidates without the residence/latency
-// thresholds for a live connection. The current server can still win if its
-// WebSocket has not failed to reconnect and it remains the fastest candidate.
+// SelectAfterDisconnect bypasses the residence threshold when inbox reconciliation fails.
 func (c *Client) SelectAfterDisconnect(ctx context.Context) (bool, error) {
 	return c.selectFastest(ctx, true)
 }
@@ -272,10 +216,10 @@ func (c *Client) selectFastest(ctx context.Context, disconnected bool) (bool, er
 		observation := observations[address]
 		m := c.measurements[address]
 		m.healthy = observation.err == nil
-		if !m.healthy || now.Before(m.blockedUntil) || now.Before(m.websocketBlockedUntil) || address == current && m.failures >= 2 {
+		if !m.healthy || now.Before(m.blockedUntil) || address == current && (m.failures >= 2 || disconnected && m.failures > 0) {
 			continue
 		}
-		if m.latency == 0 {
+		if m.latency == 0 || disconnected {
 			m.latency = observation.latency
 		} else {
 			m.latency = (m.latency*7 + observation.latency*3) / 10
@@ -292,7 +236,7 @@ func (c *Client) selectFastest(ctx context.Context, disconnected bool) (bool, er
 		c.selectionMu.Unlock()
 		return false, nil
 	}
-	failed := disconnected || !old.healthy || old.failures >= 2 || now.Before(old.websocketBlockedUntil)
+	failed := disconnected || !old.healthy || old.failures >= 2
 	if !failed && !initial && (now.Sub(c.lastSwitch) < minimumResidence || old.latency-bestLatency < 10*time.Millisecond || bestLatency*5 > old.latency*4) {
 		c.selectionMu.Unlock()
 		return false, nil
@@ -310,12 +254,7 @@ func (c *Client) selectFastest(ctx context.Context, disconnected bool) (bool, er
 func (c *Client) probe(ctx context.Context, address string) (time.Duration, error) {
 	var total time.Duration
 	for i := 0; i < 2; i++ {
-		attempt, stop := context.WithTimeout(ctx, func() time.Duration {
-			if strings.HasPrefix(address, "rns://") {
-				return 15 * time.Second
-			}
-			return probeTimeout
-		}())
+		attempt, stop := context.WithCancel(ctx)
 		req, err := http.NewRequestWithContext(attempt, http.MethodGet, address+"/health", nil)
 		if err != nil {
 			stop()
@@ -363,9 +302,6 @@ func (c *Client) switchServer(ctx context.Context, address string) error {
 	if address == c.baseURL {
 		return nil
 	}
-	for ws := range c.websockets {
-		ws.disconnect()
-	}
 	// Pinned clients bypass this client's lease while the transition is exclusive.
 	next := NewClient(address)
 	next.httpClient = c.httpClient
@@ -376,11 +312,10 @@ func (c *Client) switchServer(ctx context.Context, address string) error {
 	}
 	c.registrationMu.Unlock()
 	sort.Slice(registrations, func(i, j int) bool { return registrations[i].ID < registrations[j].ID })
-	servers := c.Servers()
 	transition, stop := context.WithTimeout(ctx, 5*time.Second)
 	defer stop()
 	for _, req := range registrations {
-		req.MuninnServers = withoutServer(servers, address)
+		// The signature covers all fields, including the original server list.
 		if err := next.Register(transition, &req); err != nil {
 			// Keep the old registration intact. Prepared records expire by TTL;
 			// a failed switch never removes data from either server.
@@ -393,10 +328,4 @@ func (c *Client) switchServer(ctx context.Context, address string) error {
 	c.measurements[address].failures = 0
 	c.selectionMu.Unlock()
 	return nil
-}
-
-func (c *Client) bind(ws *WSClient) {
-	c.endpointMu.Lock()
-	c.websockets[ws] = struct{}{}
-	c.endpointMu.Unlock()
 }

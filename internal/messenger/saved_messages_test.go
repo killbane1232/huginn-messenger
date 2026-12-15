@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"encoding/json"
 	"net/http"
-	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"sync/atomic"
@@ -13,8 +12,9 @@ import (
 
 	"github.com/killbane1232/huginn-messenger/internal/chunk"
 	"github.com/killbane1232/huginn-messenger/internal/muninn"
+	"github.com/killbane1232/huginn-messenger/internal/protocol"
+	"github.com/killbane1232/huginn-messenger/internal/rnstest"
 	"github.com/killbane1232/huginn-messenger/internal/store"
-	"github.com/killbane1232/huginn-messenger/internal/webrtc"
 )
 
 func savedTestMessenger(t *testing.T, endpoint string) *Messenger {
@@ -40,7 +40,7 @@ func assertNoSavedDelivery(t *testing.T, m *Messenger) {
 
 func TestSavedMessagesOfflinePersistenceAndReplication(t *testing.T) {
 	var requests atomic.Int32
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srv := rnstest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		requests.Add(1)
 		http.Error(w, "offline", http.StatusServiceUnavailable)
 	}))
@@ -116,7 +116,7 @@ func TestSavedMessagesOfflinePersistenceAndReplication(t *testing.T) {
 
 func TestSavedAttachmentsStayPrivateAndSurviveSourceRemoval(t *testing.T) {
 	var requests atomic.Int32
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srv := rnstest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		requests.Add(1)
 		// Same username, different signing key is not an account replica.
 		_ = json.NewEncoder(w).Encode(muninn.Peer{ID: "stranger", Login: "receiver", SignatureKey: "other-key", LastSeen: time.Now(), TTLSeconds: 120})
@@ -150,7 +150,7 @@ func TestSavedAttachmentsStayPrivateAndSurviveSourceRemoval(t *testing.T) {
 	if err := m.store.DeleteExpiredChunks(time.Now().Add(365 * 24 * time.Hour)); err != nil {
 		t.Fatal(err)
 	}
-	req := webrtc.ChunkGetRequest{FileID: file.FileID, ChunkIndex: 0}
+	req := protocol.ChunkGetRequest{FileID: file.FileID, ChunkIndex: 0}
 	if _, ok := m.handleChunkGet("stranger", req); ok {
 		t.Fatal("private attachment exposed to another account")
 	}
@@ -181,7 +181,7 @@ func TestSavedAttachmentsStayPrivateAndSurviveSourceRemoval(t *testing.T) {
 		t.Fatal(err)
 	}
 	for index, data := range chunks {
-		req := webrtc.ChunkStoreRequest{FileID: file.FileID, ChunkIndex: index, Data: data}
+		req := protocol.ChunkStoreRequest{FileID: file.FileID, ChunkIndex: index, Data: data}
 		if err := replica.handleChunkStore("stranger", req); err == nil {
 			t.Fatal("accepted private chunks from another account")
 		}
@@ -203,17 +203,17 @@ func TestSavedAttachmentsStayPrivateAndSurviveSourceRemoval(t *testing.T) {
 		t.Fatal(err)
 	}
 	// No own peer available: missing chunks must not fall back to Muninn or
-	// third-party storage peers. Nil RTC would also catch such a fallback.
+	// third-party storage peers. A nil transport would also catch such a fallback.
 	replica.replicaPeers = map[string]bool{}
 	before := requests.Load()
-	replica.requestMissingChunkFromPeer(replica.ctx, file.FileID, 0, m.Key, "")
+	replica.requestMissingFileChunks(replica.ctx, file, nil, m.Key, "")
 	if requests.Load() != before {
 		t.Fatal("private chunk lookup escaped to the directory")
 	}
 }
 
 func TestSavedMessageAttachmentFailureIsAtomic(t *testing.T) {
-	m := savedTestMessenger(t, "http://127.0.0.1:1")
+	m := savedTestMessenger(t, "rns://00000000000000000000000000000000")
 	if err := m.SendMessage(SavedMessagesChatID, "not saved", []string{filepath.Join(t.TempDir(), "missing")}, 0); err == nil {
 		t.Fatal("missing attachment was accepted")
 	}

@@ -5,16 +5,16 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
-	"net/http/httptest"
 	"reflect"
 	"testing"
 
 	hcrypto "github.com/killbane1232/huginn-messenger/internal/crypto"
 	"github.com/killbane1232/huginn-messenger/internal/muninn"
+	"github.com/killbane1232/huginn-messenger/internal/rnstest"
 )
 
-func TestRegisterRecreatesPeerWhenRefreshCannotFindIt(t *testing.T) {
-	signPublic, _, err := hcrypto.GenerateSigningKey()
+func TestReregistrationAlwaysSignsFullRequest(t *testing.T) {
+	signPublic, signPrivate, err := hcrypto.GenerateSigningKey()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -25,12 +25,9 @@ func TestRegisterRecreatesPeerWhenRefreshCannotFindIt(t *testing.T) {
 
 	var methods []string
 	var registered muninn.RegisterRequest
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srv := rnstest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		methods = append(methods, r.Method)
 		switch r.Method {
-		case http.MethodPut:
-			w.WriteHeader(http.StatusNotFound)
-			_, _ = w.Write([]byte(`{"error":"peer not found"}`))
 		case http.MethodPost:
 			if err := json.NewDecoder(r.Body).Decode(&registered); err != nil {
 				t.Errorf("decode registration: %v", err)
@@ -45,11 +42,11 @@ func TestRegisterRecreatesPeerWhenRefreshCannotFindIt(t *testing.T) {
 	const username = "alice"
 	key := username + ":" + hcrypto.EncodeKey(signPublic)
 	m := &Messenger{
-		ID:            "peer-id",
-		Username:      username,
-		signPublic:    signPublic,
+		ID:         "peer-id",
+		Username:   username,
+		signPublic: signPublic, signPrivate: signPrivate,
 		encPublic:     encPublic,
-		muninnClient:  muninn.NewClient(srv.URL),
+		muninnClient:  testClient(srv.URL),
 		registeredMap: map[string]bool{key: true},
 		ctx:           context.Background(),
 	}
@@ -57,10 +54,10 @@ func TestRegisterRecreatesPeerWhenRefreshCannotFindIt(t *testing.T) {
 	if err := m.Register(); err != nil {
 		t.Fatal(err)
 	}
-	if want := []string{http.MethodPut, http.MethodPost}; !reflect.DeepEqual(methods, want) {
+	if want := []string{http.MethodPost}; !reflect.DeepEqual(methods, want) {
 		t.Fatalf("request methods = %v, want %v", methods, want)
 	}
-	if registered.ID != m.ID || registered.Login != username {
+	if registered.RNSBinding == "" || registered.ID != m.ID || registered.Login != username {
 		t.Fatalf("registration identity = %+v", registered)
 	}
 	if registered.EncryptionKey == "" || registered.SignatureKey == "" {
@@ -71,29 +68,14 @@ func TestRegisterRecreatesPeerWhenRefreshCannotFindIt(t *testing.T) {
 	}
 }
 
-func TestRefreshNotFoundHasTypedError(t *testing.T) {
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		w.WriteHeader(http.StatusNotFound)
-		_, _ = w.Write([]byte(`{"error":"peer not found"}`))
-	}))
-	defer srv.Close()
-
-	err := muninn.NewClient(srv.URL).Refresh(context.Background(), &muninn.RefreshRequest{
-		ID: "missing", Login: "alice", SignatureKey: "signature",
-	})
-	if !errors.Is(err, muninn.ErrPeerNotFound) {
-		t.Fatalf("refresh error = %v, want ErrPeerNotFound", err)
-	}
-}
-
 func TestHeartbeatNotFoundHasTypedError(t *testing.T) {
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+	srv := rnstest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusNotFound)
 		_, _ = w.Write([]byte(`{"error":"peer not found"}`))
 	}))
 	defer srv.Close()
 
-	err := muninn.NewClient(srv.URL).Heartbeat(context.Background(), "missing", peerTTLSeconds)
+	err := testClient(srv.URL).Heartbeat(context.Background(), "missing", peerTTLSeconds)
 	if !errors.Is(err, muninn.ErrPeerNotFound) {
 		t.Fatalf("heartbeat error = %v, want ErrPeerNotFound", err)
 	}

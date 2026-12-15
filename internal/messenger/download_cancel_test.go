@@ -5,19 +5,19 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"net/http"
-	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"testing"
 	"time"
 
 	"github.com/killbane1232/huginn-messenger/internal/muninn"
+	"github.com/killbane1232/huginn-messenger/internal/rnstest"
 	"github.com/killbane1232/huginn-messenger/internal/store"
 )
 
 func TestCancelDownloadInterruptsRequestAndSurvivesRestart(t *testing.T) {
 	started := make(chan struct{})
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srv := rnstest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		close(started)
 		<-r.Context().Done()
 	}))
@@ -30,7 +30,7 @@ func TestCancelDownloadInterruptsRequestAndSurvivesRestart(t *testing.T) {
 	}
 	m := newFileDownloadTestMessenger(db, dir)
 	m.ctx = context.Background()
-	m.muninnClient = muninn.NewClient(srv.URL)
+	m.muninnClient = testClient(srv.URL)
 	m.peersMap = map[string]muninn.Peer{"sender:key": {ID: "sender", Login: "sender", SignatureKey: "key"}}
 	contents := []byte("late download")
 	hash := sha256.Sum256(contents)
