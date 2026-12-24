@@ -54,6 +54,14 @@ fn copied_profile_keeps_queue_while_imported_snapshot_omits_it() -> Result<()> {
 
     core.send(group, "Второе")?;
     assert_eq!(core.outbox(10)?.as_array().unwrap().len(), 2);
-    assert_eq!(Core::open(&original, "alice")?.outbox(10)?, queue);
+    // Outbox reads report the remaining lifetime, which can tick down
+    // between the two reads. Compare every persistent field exactly.
+    let mut original_queue = Core::open(&original, "alice")?.outbox(10)?;
+    assert_eq!(original_queue.as_array().unwrap().len(), 1);
+    let initial_ttl = queue[0]["ttl_seconds"].as_i64().unwrap();
+    let remaining = original_queue[0]["ttl_seconds"].as_i64().unwrap();
+    assert!((1..=initial_ttl).contains(&remaining));
+    original_queue[0]["ttl_seconds"] = json!(initial_ttl);
+    assert_eq!(original_queue, queue);
     Ok(())
 }
