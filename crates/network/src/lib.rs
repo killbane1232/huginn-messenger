@@ -141,6 +141,44 @@ impl Network {
         ensure!(!self.runtime.stopped(), "Network stopped");
         self.runtime.lookup(peer_key)
     }
+
+    /// Acknowledge the local notification after Muninn accepts a direct
+    /// recipient's signed receipt. Group and saved messages stay local.
+    /// This performs blocking I/O and belongs on a worker thread.
+    pub fn mark_read(&self, id: &str) -> Result<()> {
+        let rt = &self.runtime;
+        let message = rt.core.message(id)?;
+        let chat = directory::string(&message, "chat_id")?;
+        if chat != huginn_core::SAVED_MESSAGES && message["author_key"] == chat {
+            let me = rt.core.me()?;
+            let recipient = directory::string(&me, "peer_key")?;
+            if chat != recipient {
+                let receipt = rt.core.keys()?.read_receipt(recipient, id)?;
+                // Direct delivery can beat registration of the sender's copy.
+                // Retry only that race, never a rejection or transport error.
+                let mut delays = [50, 150, 400, 800].into_iter();
+                loop {
+                    ensure!(!rt.stopped(), "Network stopped");
+                    let reply = rt.rpc("/api/v1/chunks/read", Some(&receipt))?;
+                    if reply.status == 404 {
+                        if let Some(ms) = delays.next() {
+                            thread::sleep(std::time::Duration::from_millis(ms));
+                            continue;
+                        }
+                    }
+                    ensure!(
+                        (200..300).contains(&reply.status),
+                        "Muninn status {}",
+                        reply.status
+                    );
+                    break;
+                }
+            }
+        }
+        rt.core.ack_notification(id)?;
+        Ok(())
+    }
+
     pub fn status(&self) -> Value {
         let rt = &self.runtime;
         let last_poll_age_ms = rt
