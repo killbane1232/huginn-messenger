@@ -33,6 +33,7 @@ pub struct Core {
     db: Mutex<Connection>,
     keys: KeyFile,
     bot_updates: bool,
+    manual_downloads: bool,
 }
 
 impl Core {
@@ -89,6 +90,7 @@ impl Core {
             db: Mutex::new(db),
             keys,
             bot_updates: false,
+            manual_downloads: false,
         })
     }
 

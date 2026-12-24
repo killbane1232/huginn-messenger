@@ -16,6 +16,21 @@ pub(super) fn track(db: &Connection, uid: &str) -> Result<()> {
 }
 
 impl Core {
+    /// Opt in before starting the transport. Receiving or synchronizing a
+    /// message only indexes its attachments until a local user requests one.
+    pub fn with_manual_downloads(mut self) -> Self {
+        self.manual_downloads = true;
+        self
+    }
+
+    // config_values stays on this device across restarts and profile changes.
+    // Scope requests to the current identity and the exact retry window.
+    // Legacy attempt counters can include automatic retries, not user intent.
+    pub(super) fn download_scope(&self) -> Option<String> {
+        self.manual_downloads
+            .then(|| format!("download-request/{}/", self.keys.sign_public))
+    }
+
     /// Completeness only. Decryption authenticates the contents before export.
     pub fn has_file(&self, uid: &str, total: usize) -> Result<bool> {
         ensure!(total > 0, "invalid attachment length");
@@ -33,11 +48,14 @@ impl Core {
             .prepare_cached(
                 "SELECT EXISTS(SELECT 1 FROM attachment_refs WHERE file_id=?1)
              AND NOT EXISTS(SELECT 1 FROM saved_message_files WHERE file_id=?1)
+             AND (?2 IS NULL OR EXISTS(SELECT 1 FROM file_downloads d
+                 JOIN config_values c ON c.name=?2||d.file_id AND c.value=d.expires_at
+                 WHERE d.file_id=?1))
              AND NOT EXISTS(SELECT 1 FROM file_downloads WHERE file_id=?1
                  AND (cancelled_at IS NOT NULL OR stopped_at IS NOT NULL
                       OR expires_at<=unixepoch() OR completed_at IS NOT NULL))",
             )?
-            .query_row([uid], |r| r.get(0))?)
+            .query_row(params![uid, self.download_scope()], |r| r.get(0))?)
     }
 
     pub fn file_downloads(&self) -> Result<Value> {
@@ -52,14 +70,18 @@ impl Core {
             )
             SELECT json_object('file_id',file_id, 'filename',filename, 'author_key',author, 'total_chunks',total_chunks,
                 'received_chunks',received, 'status', CASE
-                    WHEN completed_at IS NOT NULL THEN 'completed'
+                    WHEN completed_at IS NOT NULL AND (?1 IS NULL OR received=total_chunks) THEN 'completed'
+                    WHEN ?1 IS NOT NULL AND received<total_chunks AND NOT EXISTS(SELECT 1
+                        FROM attachment_refs WHERE file_id=downloads.file_id AND original_path='') THEN 'unavailable'
                     WHEN cancelled_at IS NOT NULL THEN 'cancelled'
                     WHEN received=total_chunks AND total_chunks>0 THEN 'ready'
                     WHEN stopped_at IS NOT NULL THEN 'stopped'
+                    WHEN ?1 IS NOT NULL AND NOT EXISTS(SELECT 1 FROM config_values
+                        WHERE name=?1||downloads.file_id AND value=downloads.expires_at) THEN 'available'
                     WHEN expires_at<=unixepoch() THEN 'expired'
                     ELSE 'downloading' END)
             FROM downloads ORDER BY first_seen_at DESC,file_id");
-        collect_values(&*self.db()?, &sql, [])
+        collect_values(&*self.db()?, &sql, [self.download_scope()])
     }
 
     pub fn cancel_download(&self, uid: &str) -> Result<Value> {
@@ -76,13 +98,28 @@ impl Core {
     pub fn retry_download(&self, uid: &str) -> Result<Value> {
         self.write(|db| {
             let n = db.execute(
-                "UPDATE file_downloads SET stopped_at=NULL, cancelled_at=NULL,
+                "UPDATE file_downloads SET stopped_at=NULL, cancelled_at=NULL, completed_at=NULL,
                  first_seen_at=unixepoch(),expires_at=unixepoch()+?2
-                 WHERE file_id=?1 AND completed_at IS NULL AND
+                 WHERE file_id=?1 AND (completed_at IS NULL OR ?3) AND
                    EXISTS (SELECT 1 FROM attachment_refs WHERE file_id=?1 AND original_path='')",
-                params![uid, DOWNLOAD_WINDOW],
+                params![uid, DOWNLOAD_WINDOW, self.manual_downloads],
             )?;
             ensure!(n == 1, "attachment unavailable for retry");
+            if let Some(scope) = self.download_scope() {
+                // Preserve expired entries in the download manager, and leave
+                // other profiles' requests alone when pruning deleted messages.
+                db.execute(
+                    "DELETE FROM config_values WHERE name GLOB 'download-request/*'
+                     AND substr(name,1,length(?1))=?1 AND NOT EXISTS(SELECT 1
+                         FROM attachment_refs WHERE file_id=substr(config_values.name,length(?1)+1))",
+                    [&scope],
+                )?;
+                db.execute(
+                    "INSERT OR REPLACE INTO config_values(name,value)
+                     SELECT ?1||file_id,expires_at FROM file_downloads WHERE file_id=?2",
+                    params![scope, uid],
+                )?;
+            }
             db.execute(
                 "INSERT INTO download_details(file_id,attempts) VALUES (?,1)
                  ON CONFLICT(file_id) DO UPDATE SET attempts=attempts+1,failure=''",

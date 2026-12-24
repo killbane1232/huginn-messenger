@@ -396,9 +396,10 @@ impl Core {
         collect_values(&*self.db()?,&format!("SELECT json_object('file_id',d.file_id,'total_chunks',d.total_chunks)
             FROM file_downloads d JOIN saved_message_files s USING(file_id)
             WHERE cancelled_at IS NULL AND stopped_at IS NULL AND completed_at IS NULL AND expires_at>unixepoch()
+            AND (?1 IS NULL OR EXISTS(SELECT 1 FROM config_values WHERE name=?1||d.file_id AND value=d.expires_at))
             AND d.total_chunks>0 AND EXISTS(SELECT 1 FROM attachment_refs a WHERE a.file_id=d.file_id)
             AND (SELECT count(*) FROM chunks WHERE file_id=d.file_id AND chunk_index BETWEEN 0 AND d.total_chunks-1
-                AND {}+ttl_seconds>unixepoch())<d.total_chunks ORDER BY d.first_seen_at",queue::START),[])
+                AND {}+ttl_seconds>unixepoch())<d.total_chunks ORDER BY d.first_seen_at",queue::START),[self.download_scope()])
     }
 
     /// Walk a private download's gaps in order. Never read or decrypt pieces
@@ -409,8 +410,9 @@ impl Core {
             "SELECT d.total_chunks FROM file_downloads d JOIN saved_message_files s USING(file_id)
              WHERE d.file_id=? AND d.cancelled_at IS NULL AND d.stopped_at IS NULL
              AND d.completed_at IS NULL AND d.expires_at>unixepoch()
+             AND (?2 IS NULL OR EXISTS(SELECT 1 FROM config_values WHERE name=?2||d.file_id AND value=d.expires_at))
              AND EXISTS (SELECT 1 FROM attachment_refs a WHERE a.file_id=d.file_id)",
-        )?.query_row([uid], |r|r.get(0)).optional()?;
+        )?.query_row(params![uid, self.download_scope()], |r|r.get(0)).optional()?;
         let Some(total) = total else { return Ok(None) };
         let mut next = i64::try_from(from)?;
         let mut statement = db.prepare_cached(&format!(
@@ -453,8 +455,9 @@ impl Core {
                 "SELECT EXISTS(SELECT 1 FROM saved_message_files s JOIN file_downloads d USING(file_id)
                  JOIN attachment_refs a USING(file_id)
                  WHERE s.file_id=? AND d.total_chunks=? AND d.cancelled_at IS NULL AND d.stopped_at IS NULL
+                 AND (?3 IS NULL OR EXISTS(SELECT 1 FROM config_values WHERE name=?3||d.file_id AND value=d.expires_at))
                  AND d.completed_at IS NULL AND d.expires_at>unixepoch())",
-                params![uid,i64::try_from(env.total_chunks)?],|r|r.get(0))?;
+                params![uid,i64::try_from(env.total_chunks)?, self.download_scope()],|r|r.get(0))?;
             ensure!(exists,"inactive saved attachment");
             db.execute("INSERT INTO chunks(file_id,chunk_index,data,created_at,ttl_seconds)
                 VALUES (?,?,?,?,?) ON CONFLICT(file_id,chunk_index) DO NOTHING",

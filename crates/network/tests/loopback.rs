@@ -12,8 +12,23 @@ mod muninn;
 use muninn::{config, wait, Running};
 
 fn client(dir: &Path, name: &str, port: u16, server: &str) -> Result<(Arc<Core>, Network)> {
+    start_client(dir, name, port, server, false)
+}
+
+fn start_client(
+    dir: &Path,
+    name: &str,
+    port: u16,
+    server: &str,
+    manual: bool,
+) -> Result<(Arc<Core>, Network)> {
     let cfg = config(dir, port, false)?;
-    let core = Arc::new(Core::open(dir.join("db"), name)?);
+    let core = Core::open(dir.join("db"), name)?;
+    let core = Arc::new(if manual {
+        core.with_manual_downloads()
+    } else {
+        core
+    });
     if name == "relay" {
         core.save_config(&json!({"peer_flag":"thick"}))?;
     }
@@ -39,6 +54,32 @@ fn publish(dir: &Path, name: &str, data: &str) -> Result<()> {
 #[test]
 #[ignore = "requires MUNINN_TEST_BINARY and loopback TCP"]
 fn loopback() -> Result<()> {
+    exchange_files(false)
+}
+
+#[test]
+#[ignore = "requires MUNINN_TEST_BINARY and loopback TCP"]
+fn manual_attachment_downloads() -> Result<()> {
+    exchange_files(true)
+}
+
+fn request_attachment(core: &Core, net: &Network, file: &str) -> Result<()> {
+    // Let the background workers run with a live source before the click.
+    net.wake();
+    thread::sleep(Duration::from_secs(2));
+    assert_eq!(core.stored_chunk_count(file)?, 0);
+    assert!(core
+        .file_downloads()?
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|row| row["file_id"] == file && row["status"] == "available"));
+    core.retry_download(file)?;
+    net.wake_download(file);
+    Ok(())
+}
+
+fn exchange_files(manual: bool) -> Result<()> {
     if let Ok(root) = env::var("HUGINN_TEST_RELAY") {
         let path = Path::new(&root).join("relay");
         let (relay, network) = client(
@@ -131,10 +172,13 @@ fn loopback() -> Result<()> {
     assert_eq!(a.message(id)?["delivery_status"], "placed");
     drop(net);
     // Force actual retrieval from the relay. The sender is unavailable.
-    let (b, bnet) = client(&root.join("bob"), "bob", port, target)?;
+    let (b, bnet) = start_client(&root.join("bob"), "bob", port, target, manual)?;
     wait("offline receive", || b.has_message(id).unwrap())?;
     assert_eq!(b.message(id)?["text"], "offline");
     assert_eq!(b.message(id)?["author_key"], a.me()?["peer_key"]);
+    if manual {
+        request_attachment(&b, &bnet, file)?;
+    }
     wait("attachment", || b.file_content(file).is_ok())?;
     assert_eq!(b.file_content(file)?, payload);
     bnet.search(&key)?;
@@ -167,7 +211,12 @@ fn loopback() -> Result<()> {
         "reused transfer code accepted"
     );
     let new_dir = root.join("replica");
-    let replica = Arc::new(transfer.apply_to_new(new_dir.join("db"))?);
+    let replica = transfer.apply_to_new(new_dir.join("db"))?;
+    let replica = Arc::new(if manual {
+        replica.with_manual_downloads()
+    } else {
+        replica
+    });
     assert_eq!(replica.message(hello_id)?["text"], "hello");
     assert_eq!(b.message(id)?["text"], "offline");
     assert_eq!(b.me()?["peer_key"], bob_key);
@@ -184,6 +233,9 @@ fn loopback() -> Result<()> {
     let update = replica.message(&post)?;
     assert_eq!(update["text"], "sync after pairing");
     let file = update["files"][0]["file_id"].as_str().unwrap();
+    if manual {
+        request_attachment(&replica, &rnet, file)?;
+    }
     wait("private attachment", || replica.file_content(file).is_ok())?;
     assert_eq!(replica.file_content(file)?, [17; 1537]);
     assert!(replica.chunk(file, 0)?.is_null());

@@ -87,6 +87,44 @@ fn incremental_edits_acknowledgements_and_tombstones() -> Result<()> {
 }
 
 #[test]
+fn manual_saved_files_require_a_local_request_after_sync_and_profile_switch() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("saved.bin");
+    std::fs::write(&path, b"private attachment")?;
+    let phone = Core::open(":memory:", "alice")?;
+    let me = phone.set_peer_id("phone")?;
+    let account = me["peer_key"].as_str().unwrap();
+    let mut tablet = Core::open(":memory:", "bob")?.with_manual_downloads();
+    let other = tablet.set_peer_id("tablet")?;
+    let keys = tablet.keys()?;
+    tablet.import_profile(account, phone.keys()?, &phone.export_snapshot()?)?;
+    let saved = phone.send_json(&json!({"chat_id":SAVED_MESSAGES,"files":[path]}))?;
+    let uid = saved["files"][0]["file_id"].as_str().unwrap();
+    let (checkpoint, snapshot) = phone.export_state("tablet", account)?;
+    tablet.import_state("phone", account, checkpoint, &snapshot)?;
+    assert_eq!(tablet.file_downloads()?[0]["status"], "available");
+    assert_eq!(tablet.pending_saved_files()?, json!([]));
+    assert_eq!(tablet.next_saved_chunk(uid, 0)?, None);
+    let bytes = STANDARD.decode(phone.replica_chunk(uid, 0)?["data"].as_str().unwrap())?;
+    assert!(tablet.store_replica_chunk(uid, 0, &bytes, 3600).is_err());
+    tablet.retry_download(uid)?;
+    assert_eq!(tablet.next_saved_chunk(uid, 0)?, Some(0));
+    tablet.import_profile(other["peer_key"].as_str().unwrap(), keys, &[])?;
+    assert_eq!(tablet.pending_saved_files()?, json!([]));
+    tablet.import_profile(account, phone.keys()?, &[])?;
+    assert_eq!(tablet.pending_saved_files()?[0]["file_id"], uid);
+    assert!(!tablet.download_allowed(uid)?);
+    tablet.cancel_download(uid)?;
+    assert_eq!(tablet.next_saved_chunk(uid, 0)?, None);
+    tablet.retry_download(uid)?;
+    tablet.store_replica_chunk(uid, 0, &bytes, 3600)?;
+    assert_eq!(tablet.pending_saved_files()?, json!([]));
+    assert_eq!(tablet.file_downloads()?[0]["status"], "ready");
+    assert_eq!(tablet.file_content(uid)?, b"private attachment");
+    Ok(())
+}
+
+#[test]
 fn saved_attachments_stay_on_the_private_route() -> Result<()> {
     let a = Core::open(":memory:", "alice")?;
     let me = a.set_peer_id("phone")?;

@@ -225,6 +225,80 @@ fn group_consent_no_secret_leaks_and_group_delivery() -> Result<()> {
 }
 
 #[test]
+fn manual_downloads_gate_legacy_and_new_attachments_until_requested() -> Result<()> {
+    let dir = tempdir()?;
+    let path = dir.path().join("document.bin");
+    let db = dir.path().join("profile.db");
+    std::fs::write(&path, [42u8; 1550])?;
+    let alice = Core::open(":memory:", "alice")?;
+    let bob = Core::open(&db, "bob")?;
+    let target = bob.set_peer_id("phone")?;
+    alice.upsert_peer(&target)?;
+    let send = |bob: &Core| -> Result<String> {
+        let msg = alice.send_json(&json!({"chat_id":target["peer_key"],"files":[path]}))?;
+        let incoming = payload(&alice, bob, msg["msg_id"].as_str().unwrap(), None)?;
+        bob.receive(&incoming)?;
+        Ok(msg["files"][0]["file_id"].as_str().unwrap().into())
+    };
+    let old = send(&bob)?;
+    assert!(bob.download_allowed(&old)?);
+    bob.retry_download(&old)?; // A legacy attempt is not permission in manual mode.
+    let chunk = |index| -> Result<Vec<u8>> {
+        Ok(STANDARD.decode(alice.chunk(&old, index)?["data"].as_str().unwrap())?)
+    };
+    bob.store_chunk(&old, 0, &chunk(0)?, 3600)?;
+    drop(bob);
+
+    let open = || Core::open(&db, "").map(Core::with_manual_downloads);
+    let bob = open()?;
+    let new = send(&bob)?;
+    for _ in 0..2 {
+        let records = bob.file_downloads()?;
+        assert_eq!(records.as_array().unwrap().len(), 2);
+        assert!(records
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|r| r["status"] == "available"));
+        assert!(!bob.download_allowed(&old)?);
+        assert!(!bob.download_allowed(&new)?);
+    }
+    assert_eq!(bob.stored_chunk_count(&old)?, 1);
+    bob.retry_download(&old)?;
+    assert!(bob.download_allowed(&old)?);
+    assert!(!bob.download_allowed(&new)?);
+    drop(bob);
+
+    let bob = open()?;
+    assert!(bob.download_allowed(&old)?);
+    bob.cancel_download(&old)?;
+    drop(bob);
+    let bob = open()?;
+    assert!(!bob.download_allowed(&old)?);
+    bob.retry_download(&old)?;
+    bob.store_chunk(&old, 1, &chunk(1)?, 3600)?;
+    assert_eq!(bob.file_content(&old)?, vec![42u8; 1550]);
+    drop(bob);
+    let bob = open()?;
+    let records = bob.file_downloads()?;
+    assert!(records
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|r| r["file_id"] == old && r["status"] == "ready"));
+    assert!(!bob.download_allowed(&new)?);
+    bob.clear_personal_chunks(std::slice::from_ref(&old))?;
+    assert!(!bob.download_allowed(&old)?);
+    assert_eq!(bob.stored_chunk_count(&old)?, 0);
+    // A cleaned-up outgoing original has no remote retry action.
+    let alice = alice.with_manual_downloads();
+    alice.clear_personal_chunks(std::slice::from_ref(&new))?;
+    assert_eq!(alice.file_downloads()?[0]["status"], "unavailable");
+    assert!(alice.retry_download(&new).is_err());
+    Ok(())
+}
+
+#[test]
 fn attachments_stream_and_do_not_leak_local_paths() -> Result<()> {
     let (a, b, _, bk) = pair()?;
     let dir = tempdir()?;

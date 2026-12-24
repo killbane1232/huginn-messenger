@@ -135,6 +135,16 @@ impl Network {
         let _ = self.runtime.send.try_send(());
         let _ = self.runtime.downloads.try_send(());
     }
+    /// Wake only the relevant worker after an explicit attachment request.
+    /// Saved files are pulled during private device synchronization.
+    pub fn wake_download(&self, file_id: &str) {
+        let rt = &self.runtime;
+        if let Ok(Some(_)) = rt.core.next_saved_chunk(file_id, 0) {
+            let _ = rt.sync.try_send((String::new(), Value::Null));
+        } else {
+            let _ = rt.downloads.try_send(());
+        }
+    }
     /// Only resolve exact account keys. Never send a local search term.
     /// This blocks for an RPC. Call it from a background worker.
     pub fn search(&self, peer_key: &str) -> Result<Value> {
