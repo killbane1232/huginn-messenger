@@ -14,6 +14,7 @@ use std::sync::{Mutex, MutexGuard};
 use uuid::Uuid;
 
 mod account;
+mod bot;
 mod chats;
 mod downloads;
 mod groups;
@@ -31,6 +32,7 @@ const MIGRATIONS: &[(&str, &str, &str)] = include!(concat!(env!("OUT_DIR"), "/mi
 pub struct Core {
     db: Mutex<Connection>,
     keys: KeyFile,
+    bot_updates: bool,
 }
 
 impl Core {
@@ -86,6 +88,7 @@ impl Core {
         Ok(Self {
             db: Mutex::new(db),
             keys,
+            bot_updates: false,
         })
     }
 

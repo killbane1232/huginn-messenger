@@ -7,10 +7,10 @@ pub(super) fn version(v: &Value) -> (i64, &str) {
     )
 }
 
-pub(super) fn merge_edits(db: &Connection, uid: &str) -> Result<Value> {
+pub(super) fn merge_edits(db: &Connection, uid: &str) -> Result<(Value, bool)> {
     let mut m = chats::find(db, uid)?;
     if m.is_null() {
-        return Ok(m);
+        return Ok((m, false));
     }
     let raw: Option<String> = db
         .query_row(
@@ -20,6 +20,7 @@ pub(super) fn merge_edits(db: &Connection, uid: &str) -> Result<Value> {
             |r| r.get(0),
         )
         .optional()?;
+    let mut changed = false;
     if let Some(raw) = raw {
         let edit = parse(raw)?;
         if version(&edit) > version(&m)
@@ -28,13 +29,14 @@ pub(super) fn merge_edits(db: &Connection, uid: &str) -> Result<Value> {
         {
             merge_edit_fields(&mut m, &edit);
             chats::update(db, &m)?;
+            changed = true;
         }
     }
     db.execute(
         "DELETE FROM pending_message_edits WHERE message_id=?",
         [uid],
     )?;
-    Ok(m)
+    Ok((m, changed))
 }
 
 fn receive_edit(
@@ -43,7 +45,7 @@ fn receive_edit(
     author: &str,
     chat: &str,
     edit: &Value,
-) -> Result<Value> {
+) -> Result<(Value, bool)> {
     let target = required(edit, "message_id")?;
     ensure!(
         version(edit).0 > 0
@@ -109,7 +111,13 @@ impl Core {
                 let known:bool=db.query_row("SELECT EXISTS(SELECT 1 FROM group_chats WHERE uid=?)",[chat],|r|r.get(0))?;
                 ensure!(known,"unknown group");
             }
-            if !request["edit"].is_null(){return receive_edit(db,uid,author,chat,&request["edit"]);}
+            if !request["edit"].is_null() {
+                let (message, changed) = receive_edit(db,uid,author,chat,&request["edit"])?;
+                if changed {
+                    self.record_bot_message(db, &message, true)?;
+                }
+                return Ok(message);
+            }
             let mut m=json!({"msg_id":uid,"chat_id":chat,"from":login,"author_key":author,"text":text(request,"text"),
                 "timestamp":required(request,"timestamp")?});
             let mut invitation=None;
@@ -147,7 +155,9 @@ impl Core {
             if m["hidden"]!=true && m["author_key"]!=self.profile(db)?["peer_key"] {
                 db.execute("INSERT INTO notification_inbox VALUES (?)",[uid])?;
             }
-            merge_edits(db,uid)
+            let (message, _) = merge_edits(db,uid)?;
+            self.record_bot_message(db, &message, false)?;
+            Ok(message)
         })
     }
 }

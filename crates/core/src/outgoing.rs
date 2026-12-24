@@ -254,6 +254,7 @@ impl Core {
                 chats::insert(db, &recipient, &m)?,
                 "duplicate or deleted message"
             );
+            self.record_bot_message(db, &m, false)?;
         }
         Ok(m)
     }
@@ -387,6 +388,7 @@ impl Core {
                 db.execute("INSERT INTO message_transport_receipts VALUES (?)",[text(&m,"revision_id")])?;
             }
             chats::update(db,&m)?;
+            self.record_bot_message(db, &m, true)?;
             Ok(m)
         })
     }
