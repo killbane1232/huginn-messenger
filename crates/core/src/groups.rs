@@ -178,6 +178,7 @@ impl Core {
             m["revision"] = json!(1);
             m["revision_id"] = json!(id());
             chats::update(db, &m)?;
+            self.record_bot_message(db, &m, true)?;
             db.execute(
                 "DELETE FROM pending_group_invitations WHERE message_uid=?",
                 [uid],
