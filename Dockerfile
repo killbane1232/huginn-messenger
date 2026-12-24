@@ -1,18 +1,14 @@
-FROM golang:1.27.4-bookworm AS build
+FROM rust:1.100-bookworm AS builder
 WORKDIR /src
-COPY go.mod go.sum ./
-COPY third_party/reticulum-go ./third_party/reticulum-go
-RUN go mod download
-COPY . .
-RUN mkdir /out && CGO_ENABLED=0 go build -trimpath -o /out/huginn-core .
-RUN go build -trimpath -buildmode=c-shared -o /out/libhuginn_messenger.so .
-FROM scratch AS library
-COPY --from=build /out/libhuginn_messenger.so /out/libhuginn_messenger.h /
-FROM debian:bookworm-slim AS runtime
-RUN useradd --uid 10001 --create-home rns && mkdir -p /data/rns && chown -R rns:rns /data
-COPY --from=build /out/huginn-core /usr/local/bin/huginn-core
-COPY --chown=rns:rns thick-conf.conf /data/config.conf
-USER rns
+COPY Cargo.toml Cargo.lock ./
+COPY crates crates
+COPY tests tests
+RUN cargo build --locked --release -p huginn-cli
+
+FROM debian:bookworm-slim
+COPY --from=builder /src/target/release/huginn-cli /usr/local/bin/huginn-cli
+RUN mkdir /data && chown 65532:65532 /data
 WORKDIR /data
-VOLUME ["/data"]
-ENTRYPOINT ["huginn-core", "--db", "/data/core.db", "--rns-config", "/data/rns/config"]
+USER 65532:65532
+ENTRYPOINT ["huginn-cli"]
+CMD ["--stdio"]

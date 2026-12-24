@@ -1,6 +1,7 @@
-.git
-dist
-var
-**/*.db*
-**/*.log
-rns
+**
+!Cargo.toml
+!Cargo.lock
+!crates
+!crates/**
+!tests
+!tests/**

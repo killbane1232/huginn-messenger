@@ -1,0 +1,16 @@
+[package]
+name = "huginn-cli"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+anyhow = "1"
+huginn-core = { path = "../core" }
+huginn-network = { path = "../network" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[dev-dependencies]
+chrono = "0.4"
+tempfile = "3"

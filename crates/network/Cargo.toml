@@ -1,0 +1,15 @@
+[package]
+name = "huginn-network"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+huginn-rns = { path = "../rns" }
+anyhow = "1"
+base64 = "0.22"
+chrono = "0.4"
+huginn-core = { path = "../core" }
+huginn-wire = { path = "../wire" }
+serde_json = "1"
+tempfile = "3"
+uuid = { version = "1", features = ["v4"] }

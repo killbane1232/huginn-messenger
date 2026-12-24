@@ -1,0 +1,186 @@
+use super::queue::START;
+use super::*;
+
+// The retry window for a download is independent from attachment retention.
+const DOWNLOAD_WINDOW: i64 = 7 * 86400;
+
+pub(super) fn track(db: &Connection, uid: &str) -> Result<()> {
+    db.execute(
+        "INSERT INTO file_downloads(file_id, filename, total_chunks, first_seen_at, expires_at)
+         SELECT file_id,filename,total_chunks,unixepoch(),unixepoch()+?2
+         FROM attachment_refs WHERE message_uid=?1 AND total_chunks>0
+         ON CONFLICT(file_id) DO NOTHING",
+        params![uid, DOWNLOAD_WINDOW],
+    )?;
+    Ok(())
+}
+
+impl Core {
+    /// Completeness only. Decryption authenticates the contents before export.
+    pub fn has_file(&self, uid: &str, total: usize) -> Result<bool> {
+        ensure!(total > 0, "invalid attachment length");
+        Ok(self.db()?.prepare_cached(&format!(
+            "SELECT count(*)=?2 FROM chunks
+             WHERE file_id=?1 AND chunk_index BETWEEN 0 AND ?2-1 AND {START}+ttl_seconds>unixepoch()"
+        ))?.query_row(params![uid,i64::try_from(total)?], |r|r.get(0))?)
+    }
+
+    /// Check the persisted cancellation state even after a process restart.
+    /// Saved files are never requested from public storage.
+    pub fn download_allowed(&self, uid: &str) -> Result<bool> {
+        Ok(self
+            .db()?
+            .prepare_cached(
+                "SELECT EXISTS(SELECT 1 FROM attachment_refs WHERE file_id=?1)
+             AND NOT EXISTS(SELECT 1 FROM saved_message_files WHERE file_id=?1)
+             AND NOT EXISTS(SELECT 1 FROM file_downloads WHERE file_id=?1
+                 AND (cancelled_at IS NOT NULL OR stopped_at IS NOT NULL
+                      OR expires_at<=unixepoch() OR completed_at IS NOT NULL))",
+            )?
+            .query_row([uid], |r| r.get(0))?)
+    }
+
+    pub fn file_downloads(&self) -> Result<Value> {
+        let sql=format!("WITH downloads AS MATERIALIZED (
+                SELECT d.*,
+                (SELECT coalesce(nullif(json_extract(m.data,'$.author_key'),''),m.login)
+                 FROM attachment_refs a JOIN messages m USING(message_uid)
+                 WHERE a.file_id=d.file_id ORDER BY m.rowid LIMIT 1) AS author,
+                (SELECT count(*) FROM chunks WHERE file_id=d.file_id AND chunk_index BETWEEN 0 AND d.total_chunks-1
+                  AND {START}+ttl_seconds>unixepoch()) AS received
+                FROM file_downloads d WHERE EXISTS(SELECT 1 FROM attachment_refs WHERE file_id=d.file_id)
+            )
+            SELECT json_object('file_id',file_id, 'filename',filename, 'author_key',author, 'total_chunks',total_chunks,
+                'received_chunks',received, 'status', CASE
+                    WHEN completed_at IS NOT NULL THEN 'completed'
+                    WHEN cancelled_at IS NOT NULL THEN 'cancelled'
+                    WHEN received=total_chunks AND total_chunks>0 THEN 'ready'
+                    WHEN stopped_at IS NOT NULL THEN 'stopped'
+                    WHEN expires_at<=unixepoch() THEN 'expired'
+                    ELSE 'downloading' END)
+            FROM downloads ORDER BY first_seen_at DESC,file_id");
+        collect_values(&*self.db()?, &sql, [])
+    }
+
+    pub fn cancel_download(&self, uid: &str) -> Result<Value> {
+        let n = self.db()?.execute(
+            "UPDATE file_downloads SET cancelled_at=unixepoch(),stopped_at=unixepoch()
+             WHERE file_id=? AND completed_at IS NULL AND cancelled_at IS NULL
+             AND EXISTS (SELECT 1 FROM attachment_refs WHERE file_id=file_downloads.file_id)",
+            [uid],
+        )?;
+        ensure!(n == 1, "download not active");
+        Ok(ok())
+    }
+
+    pub fn retry_download(&self, uid: &str) -> Result<Value> {
+        self.write(|db| {
+            let n = db.execute(
+                "UPDATE file_downloads SET stopped_at=NULL, cancelled_at=NULL,
+                 first_seen_at=unixepoch(),expires_at=unixepoch()+?2
+                 WHERE file_id=?1 AND completed_at IS NULL AND
+                   EXISTS (SELECT 1 FROM attachment_refs WHERE file_id=?1 AND original_path='')",
+                params![uid, DOWNLOAD_WINDOW],
+            )?;
+            ensure!(n == 1, "attachment unavailable for retry");
+            db.execute(
+                "INSERT INTO download_details(file_id,attempts) VALUES (?,1)
+                 ON CONFLICT(file_id) DO UPDATE SET attempts=attempts+1,failure=''",
+                [uid],
+            )?;
+            Ok(ok())
+        })
+    }
+}
+
+impl Core {
+    /// Only referenced attachments can be selected. A message payload and
+    /// chunks stored only for other peers are never part of personal storage.
+    pub fn personal_chunks(&self) -> Result<Value> {
+        collect_values(
+            &*self.db()?,
+            "WITH files AS (
+                 SELECT file_id, max(filename) AS name FROM attachment_refs a
+                 WHERE NOT EXISTS (SELECT 1 FROM messages m WHERE m.message_uid=a.file_id)
+                 GROUP BY file_id
+             ), pieces AS (
+                 SELECT c.file_id,c.chunk_index,length(c.data) bytes
+                 FROM files f JOIN chunks c USING(file_id)
+                 UNION ALL
+                 SELECT p.file_id,p.chunk_index,length(p.data)
+                 FROM files f JOIN pending_chunks p USING(file_id) WHERE p.persist=1
+             )
+             SELECT json_object('file_id',file_id,'filename',name,'chunk_count',count(DISTINCT chunk_index),
+                   'chunk_bytes',sum(bytes))
+             FROM files JOIN pieces USING(file_id) GROUP BY file_id ORDER BY name,file_id",
+            [],
+        )
+    }
+
+    /// Explicit local cleanup. Do not follow attachment paths or remove the
+    /// message, its original file or any previously exported copy.
+    pub fn clear_personal_chunks(&self, ids: &[String]) -> Result<()> {
+        ensure!(!ids.is_empty(), "Выберите хотя бы один файл");
+        self.write(|db| {
+            for id in ids {
+                let allowed: bool = db.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM attachment_refs WHERE file_id=?1)
+                     AND NOT EXISTS(SELECT 1 FROM messages WHERE message_uid=?1)
+                     AND NOT EXISTS(SELECT 1 FROM pending_chunks WHERE file_id=?1 AND persist=0)",
+                    [id], |r|r.get(0)
+                )?;
+                ensure!(allowed, "Вложение недоступно для очистки");
+                db.execute(
+                    "INSERT INTO file_downloads(file_id,filename,total_chunks,first_seen_at,expires_at,stopped_at,cancelled_at)
+                     SELECT file_id,filename,total_chunks,unixepoch(),unixepoch(),unixepoch(),unixepoch()
+                     FROM attachment_refs WHERE file_id=? LIMIT 1
+                     ON CONFLICT(file_id) DO UPDATE SET stopped_at=unixepoch(),cancelled_at=unixepoch()",
+                    [id],
+                )?;
+                for table in ["chunks", "pending_chunks", "failed_chunks"] {
+                    db.execute(&format!("DELETE FROM {table} WHERE file_id=?"), [id])?;
+                }
+            }
+            Ok(())
+        })
+    }
+
+    pub fn attachment_uses_path(&self, path: &str) -> Result<bool> {
+        Ok(self.db()?.query_row(
+            "SELECT EXISTS(SELECT 1 FROM attachment_refs WHERE original_path=?1)
+             OR EXISTS(SELECT 1 FROM file_downloads WHERE local_path=?1)",
+            [path],
+            |r| r.get(0),
+        )?)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn local_storage_cleanup_is_scoped_and_atomic() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let source = root.path().join("test.txt");
+        std::fs::write(&source, b"private")?;
+        let core = Core::open(":memory:", "alice")?;
+        let sent =
+            core.send_json(&json!({"chat_id":SAVED_MESSAGES,"text":"note","files":[source]}))?;
+        let msg = sent["msg_id"].as_str().unwrap();
+        let file = sent["files"][0]["file_id"].as_str().unwrap();
+        let rows = core.personal_chunks()?;
+        assert_eq!(rows[0]["file_id"], file);
+        assert_eq!(rows[0]["chunk_count"], 1);
+        assert!(rows[0]["chunk_bytes"].as_u64().unwrap() > 0);
+        assert!(core
+            .clear_personal_chunks(&[file.into(), msg.into()])
+            .is_err());
+        assert_eq!(core.file_content(file)?, b"private");
+        core.clear_personal_chunks(&[file.into()])?;
+        assert_eq!(core.personal_chunks()?, json!([]));
+        assert_eq!(core.message(msg)?["text"], "note");
+        assert_eq!(std::fs::read(source)?, b"private");
+        assert!(core.pending_saved_files()?.as_array().unwrap().is_empty());
+        Ok(())
+    }
+}

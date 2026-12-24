@@ -1,36 +1,10 @@
-# Binaries
-huginn-messenger
-huginn
-*.exe
-*.test
-
-# Test artifacts
-test_dir/
-
-# Go workspace
-go.work
-go.work.sum
-
-# OS files
-*.log
-.DS_Store
-Thumbs.db
-
-# IDE
-.idea/
-.vscode/
-*.swp
-*.swo
-
-**.db*
-build.sh
-libhuginn_messenger.h
-libhuginn_messenger.so
-dist/
-
-# Reticulum Go state and build artifacts
-dist/
-var/
+/target/
+/dist/
+/var/
 /rns/
+*.db
+*.db-*
 *.db.rns/
-network-report/
+*.log
+.env
+.DS_Store
